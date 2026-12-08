@@ -2,8 +2,8 @@
   "schemaVersion": 1,
   "id": "haseen.nearby-share",
   "name": "Nearby Share",
-  "version": "1.2.1-dev",
-  "minHelperVersion": "1.2.0",
+  "version": "1.2.17-dev",
+  "minHelperVersion": "1.2.9",
   "author": "t1nk33r",
   "description": "Send and receive with LocalSend",
   "homepage": "https://github.com/t1nk333r/haseen-nearby-share",
@@ -37,6 +37,11 @@
       "type": "string",
       "default": "",
       "description": "The advertised name when deviceNameMode is custom"
+    },
+    "downloadDir": {
+      "type": "string",
+      "default": "",
+      "description": "Absolute folder for received files; empty follows the XDG Downloads folder"
     }
   }
 }

@@ -8,14 +8,15 @@ Working memory for this plugin. Kept current as work lands.
 |---|---|---|
 | Shell | Quickshell 0.3.1 (Qt 6 / QML) | Omarchy Quattro; plugin loaded by manifest |
 | Frontend | QML + plain ES5 JavaScript | `Model.js` is dependency-free and Node-`require`able |
-| LocalSend engine | Rust (`bin/omarchy-nearby-helper`) | **byte-identical to upstream** — do not modify `backend/` |
+| LocalSend engine | Rust helper, upstream's attested `helper-v1.2.9` fetched by `bin/nearby-helper-launcher` | **byte-identical to upstream** — do not modify `backend/` |
 | Tests | Node built-in `assert` + a `vm` sandbox; bash harnesses | no framework, no package.json |
-| CI | GitHub Actions | Node suites + `cargo fmt/check/test` ×3 |
+| i18n | `Strings.qml` + `i18n/*.json` (upstream) | the fork's own strings stay English |
+| CI | GitHub Actions (upstream's workflows) | Node suites, Bash suites, `cargo fmt/check/clippy/test`, x86_64 and aarch64 |
 
 Verification gates (all must pass):
 
 ```sh
-bash tests/all.sh   # model, service-state, panel-state, qml lint, updater, plugin validate
+bash tests/all.sh   # model, service-state, panel-state, i18n, qml lint, upstream's Bash suites, plugin validate
 cargo fmt --manifest-path backend/Cargo.toml --all -- --check
 ```
 
@@ -30,8 +31,8 @@ Bar (one Panel.qml PER MONITOR — view only, owns nothing singular)
   ▼
 Service.qml  (one per shell session — owns all engine state and the IPC target,
   │           and publishes itself to Bridge.qml for the bars the shell locks out)
-  └── LocalSend ── JSON over stdin/stdout ──► bin/omarchy-nearby-helper (Rust)
-                    alias supplied via Process.environment HOSTNAME (read at startup only)
+  └── LocalSend ── JSON over stdin/stdout ──► bin/nearby-helper-launcher → cached helper (Rust)
+                    alias via Process.environment HOSTNAME, folder via XDG_DOWNLOAD_DIR (both read at startup)
 ```
 
 User journeys:
@@ -49,16 +50,17 @@ Invariants that govern every change:
 - **`Panel.qml` is a view.** The bar builds one per monitor. Anything there can only
   be one of belongs in `Service.qml`. (A locally recomputed generated name violated
   this and shipped a visible bug — fixed in plan 022.)
-- **`backend/` stays byte-identical to upstream** (`git diff 3f54d18..HEAD -- backend/`
-  must be empty). This is what keeps rebases cheap; backend bugs go upstream via plan 018.
+- **`backend/` stays byte-identical to upstream** (`git diff <last-synced commit in
+  UPSTREAM.md> -- backend/` must be empty). This is what keeps rebases cheap; backend bugs go upstream via plan 018.
 - **Remote-supplied text is neutralised at ingestion**, never at the render site — three
   render sinks belong to the packaged Omarchy UI kit (`Ui/Button.qml`,
   `Ui/PanelHero.qml`) which this repo must not edit, and they use Qt's `AutoText`.
   Choke point: `Model.displayName`.
 - **Automatic paths notify; explicit paths act.** No git hook or timer may invoke a
   privileged operation (plan 013).
-- Cursor indices in the nearby view run negative: `-2` name cog, `-1` receiver
-  toggle, then `0..n` rows. `moveCursor`'s clamp, `activateCursor`'s branch, and each
+- Cursor indices in the nearby view run negative: the header is one row, `-3`
+  Rescan (drawn only while the receiver is ready), `-2` name cog, `-1` receiver
+  toggle; left and right walk it, down leaves it for `0..n` rows. `moveCursor`'s clamp, `activateCursor`'s branch, and each
   row's own `hasCursor` must be changed together.
 - **Settings are read from `~/.config/omarchy/shell.json` and written through
   `shell.updateEntryInline`.** `shell` is `services/PluginShellApi.qml`, the whole

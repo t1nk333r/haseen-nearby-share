@@ -13,5 +13,9 @@ backend/target/
 # published version.
 bin/*
 !bin/.gitkeep
+!bin/nearby-clipboard-image
+!bin/nearby-copy-file
 !bin/nearby-helper-launcher
+!bin/nearby-preview-image
 !bin/nearby-repair-helper
+!bin/nearby-show-file
