@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, anyhow};
 use localsend_rs::LocalSendServer;
 use localsend_rs::client::{LocalSendClient, ProgressCallback, TlsTrustPolicy};
-use localsend_rs::core::build_file_metadata;
+use localsend_rs::core::{MAX_REMOTE_DIRECTORY_DEPTH, validate_remote_file_name};
 use localsend_rs::crypto::TlsCertificate;
 use localsend_rs::discovery::{Discovery, HttpDiscovery, MulticastDiscovery};
 use localsend_rs::error::LocalSendError;
@@ -10,18 +10,23 @@ use localsend_rs::protocol::{DeviceInfo, FileId, FileMetadata, Protocol};
 use localsend_rs::server::{LocalSendServerBuilder, PendingRequest, ServerEvent};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io::{self, Write};
 use std::net::Ipv4Addr;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
+mod downloads;
 mod identity;
+mod received;
+mod secure_state;
 mod settings;
 
 const PEER_TTL: Duration = Duration::from_secs(90);
@@ -34,6 +39,13 @@ const MAX_OUTGOING_PIN_BYTES: usize = 4096;
 const MAX_COMMAND_LINE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 1024 * 1024;
 const MAX_PEERS: usize = 256;
+/// Peer events the frontend receives immediately in a burst, then per second.
+/// Past that, changes are coalesced into one snapshot per flush interval.
+const PEER_EVENT_BURST: f64 = 20.0;
+const PEER_EVENTS_PER_SECOND: f64 = 10.0;
+const PEER_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+/// Fingerprints remembered as HTTPS peers for the helper's lifetime.
+const MAX_HTTPS_FINGERPRINTS: usize = 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 enum CommandLine {
@@ -164,6 +176,9 @@ enum Command {
     CancelOutgoing {
         transfer_id: String,
     },
+    CancelIncoming {
+        session_id: String,
+    },
     SetIncomingPin {
         pin: String,
     },
@@ -206,35 +221,85 @@ fn emit(value: Value) {
     println!("{}", value);
 }
 
-fn human_error(error: &anyhow::Error) -> &'static str {
+/// A failure as a stable code the shell translates, and an English message for
+/// logs and for shells that predate the code.
+fn classify_error(error: &anyhow::Error) -> (&'static str, &'static str) {
     if matches!(
         error.downcast_ref::<LocalSendError>(),
         Some(LocalSendError::RateLimited)
     ) {
-        return "Too many incorrect PIN attempts";
+        return ("rate_limited", "Too many incorrect PIN attempts");
     }
     let text = format!("{error:#}").to_lowercase();
-    if text.contains("permission") {
-        "Permission denied"
+    if text.contains("offer exceeds 2 mib") {
+        (
+            "offer_too_large",
+            "Too many files or long names: transfer offer exceeds 2 MiB",
+        )
+    } else if text.contains("10,000 files") {
+        ("too_many_files", "Transfer exceeds 10,000 files")
+    } else if text.contains("32 levels") {
+        ("too_deep", "Folder exceeds 32 directory levels")
+    } else if text.contains("unsafe remote file name") {
+        (
+            "unsafe_path",
+            "Unsupported file path: hidden components, unsafe names or path too long",
+        )
+    } else if text.contains("not valid utf-8") || text.contains("no valid utf-8 name") {
+        ("invalid_utf8", "File name is not valid UTF-8")
+    } else if text.contains("no transferable files") {
+        ("no_files", "Selected folders contain no transferable files")
+    } else if text.contains("unsupported entry") {
+        (
+            "unsupported_entry",
+            "Selected folder contains an unsupported entry",
+        )
+    } else if text.contains("permission") {
+        ("permission_denied", "Permission denied")
+    } else if text.contains("cannot read") || text.contains("cannot inspect") {
+        ("unreadable", "Could not read every selected file or folder")
     } else if text.contains("address already in use") || text.contains("addrinuse") {
-        "Port 53317 is already in use"
+        ("port_in_use", "Port 53317 is already in use")
     } else if text.contains("refused") || text.contains("unreachable") {
-        "Device unavailable"
+        ("device_unavailable", "Device unavailable")
     } else if text.contains("timeout") || text.contains("timed out") {
-        "Transfer timed out"
+        ("timed_out", "Transfer timed out")
     } else if text.contains("403") || text.contains("rejected") {
-        "Transfer declined"
+        ("declined", "Transfer declined")
     } else if text.contains("401") || text.contains("pin") {
-        "PIN required"
+        ("pin_required", "PIN required")
     } else if text.contains("network") || text.contains("socket") {
-        "Network unavailable"
+        ("network_unavailable", "Network unavailable")
     } else {
-        "Transfer failed"
+        ("transfer_failed", "Transfer failed")
+    }
+}
+
+/// The receiver reports a failed session as free text: its own messages, or an
+/// I/O error from saving a file. The text stays the event's message.
+fn receive_failure_code(message: &str) -> &'static str {
+    let text = message.to_lowercase();
+    if text.contains("no space left") || text.contains("quota") {
+        "disk_full"
+    } else if text.contains("permission denied") || text.contains("read-only") {
+        "permission_denied"
+    } else if text.contains("symlink") || text.contains("unsafe") {
+        "unsafe_path"
+    } else if text.contains("did not match")
+        || text.contains("integrity")
+        || text.contains("validate")
+    {
+        "integrity_failed"
+    } else if text.contains("timed out") || text.contains("timeout") {
+        "timed_out"
+    } else {
+        "transfer_failed"
     }
 }
 
 fn event_device(device: &DeviceInfo) -> Value {
-    json!({"alias":device.alias,"version":device.version,"deviceModel":device.device_model,
+    json!({"alias":remote_name(&device.alias, 128),"version":device.version,
+        "deviceModel":device.device_model.as_deref().map(|model| remote_name(model, 128)),
         "deviceType":device.device_type,"fingerprint":device.fingerprint,"port":device.port,
         "protocol":device.protocol,"download":device.download,"ip":device.ip})
 }
@@ -246,11 +311,120 @@ fn valid_remote_text(text: &str, max: usize) -> String {
         .collect()
 }
 
-fn record_peer(registry: &Arc<Mutex<HashMap<String, Peer>>>, device: DeviceInfo) {
-    if device.fingerprint.is_empty() || device.alias.is_empty() {
-        return;
+/// An alias or file name from a peer, on one line and reading as it is stored:
+/// direction marks could make `invoice\u{202E}fdp.exe` display as a PDF, and
+/// line breaks could imitate the text around it.
+fn remote_name(text: &str, max: usize) -> String {
+    text.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061C}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{2028}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .take(max)
+        .collect()
+}
+
+/// What a request offers in total. Sizes are the sender's to declare, and a sum
+/// that wrapped around would show a huge transfer as a small one.
+fn offered_bytes(sizes: impl Iterator<Item = u64>) -> u64 {
+    sizes.fold(0, u64::saturating_add)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PeerUpdate {
+    /// Not recorded: incomplete, or a plain HTTP claim on an HTTPS identity.
+    Rejected,
+    /// Already known with the same details; only its expiry was extended.
+    Refreshed,
+    /// New or changed, and sent to the frontend.
+    Published,
+    /// New or changed, left for the next coalesced snapshot.
+    Deferred,
+}
+
+/// Decides which peer updates reach the registry and the frontend.
+///
+/// Discovery input is unauthenticated: any LAN host can announce any alias and
+/// fingerprint over multicast, HTTP discovery or `/register`, as often as it
+/// likes. Each published update is parsed and sorted by the shell's UI thread,
+/// so updates are rate-limited and coalesced. An HTTPS peer's fingerprint is
+/// what outgoing transfers pin, so a plain HTTP claim to a fingerprint already
+/// seen over HTTPS would downgrade that device to an unauthenticated address.
+struct PeerGate {
+    https_fingerprints: HashSet<String>,
+    https_order: VecDeque<String>,
+    tokens: f64,
+    refilled: Instant,
+    snapshot_pending: bool,
+}
+
+impl PeerGate {
+    fn new(now: Instant) -> Self {
+        Self {
+            https_fingerprints: HashSet::new(),
+            https_order: VecDeque::new(),
+            tokens: PEER_EVENT_BURST,
+            refilled: now,
+            snapshot_pending: false,
+        }
     }
-    {
+
+    /// Remember HTTPS identities and refuse plain HTTP claims to them.
+    fn admits(&mut self, device: &DeviceInfo) -> bool {
+        match device.protocol {
+            Protocol::Http => !self.https_fingerprints.contains(&device.fingerprint),
+            Protocol::Https => {
+                if self.https_fingerprints.insert(device.fingerprint.clone()) {
+                    self.https_order.push_back(device.fingerprint.clone());
+                    if self.https_order.len() > MAX_HTTPS_FINGERPRINTS
+                        && let Some(oldest) = self.https_order.pop_front()
+                    {
+                        self.https_fingerprints.remove(&oldest);
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    fn take_event(&mut self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.refilled).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * PEER_EVENTS_PER_SECOND).min(PEER_EVENT_BURST);
+        self.refilled = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            self.snapshot_pending = true;
+            false
+        }
+    }
+
+    fn take_pending_snapshot(&mut self) -> bool {
+        std::mem::take(&mut self.snapshot_pending)
+    }
+}
+
+fn record_peer(
+    registry: &Arc<Mutex<HashMap<String, Peer>>>,
+    gate: &Arc<Mutex<PeerGate>>,
+    device: DeviceInfo,
+) -> PeerUpdate {
+    if device.fingerprint.is_empty() || device.alias.is_empty() {
+        return PeerUpdate::Rejected;
+    }
+    let mut gate = gate.lock().unwrap();
+    if !gate.admits(&device) {
+        return PeerUpdate::Rejected;
+    }
+    let changed = {
         let mut peers = registry.lock().unwrap();
         peers.retain(|_, peer| peer.last_seen.elapsed() <= PEER_TTL);
         if !peers.contains_key(&device.fingerprint)
@@ -267,6 +441,9 @@ fn record_peer(registry: &Arc<Mutex<HashMap<String, Peer>>>, device: DeviceInfo)
         {
             peers.remove(&oldest);
         }
+        let changed = peers
+            .get(&device.fingerprint)
+            .is_none_or(|peer| peer.device != device);
         peers.insert(
             device.fingerprint.clone(),
             Peer {
@@ -274,9 +451,18 @@ fn record_peer(registry: &Arc<Mutex<HashMap<String, Peer>>>, device: DeviceInfo)
                 last_seen: Instant::now(),
             },
         );
+        changed
+    };
+    if !changed {
+        return PeerUpdate::Refreshed;
     }
-    eprintln!("peer registered: {}", valid_remote_text(&device.alias, 128));
+    if !gate.take_event(Instant::now()) {
+        return PeerUpdate::Deferred;
+    }
+    drop(gate);
+    eprintln!("peer registered: {}", remote_name(&device.alias, 128));
     emit(json!({"event":"device","device":event_device(&device)}));
+    PeerUpdate::Published
 }
 
 fn expire_and_snapshot(registry: &Arc<Mutex<HashMap<String, Peer>>>) -> Vec<Value> {
@@ -421,6 +607,7 @@ async fn start_active_discovery(
     identity: DeviceInfo,
     certificate: TlsCertificate,
     registry: Arc<Mutex<HashMap<String, Peer>>>,
+    gate: Arc<Mutex<PeerGate>>,
     force_full: bool,
 ) -> DiscoveryControl {
     let (stop_tx, mut stop_rx) = oneshot::channel();
@@ -523,14 +710,15 @@ async fn start_active_discovery(
                             eprintln!(
                                 "cached peer confirmed: {} alias={} +{} ms",
                                 ip,
-                                valid_remote_text(&device.alias, 128),
+                                remote_name(&device.alias, 128),
                                 started.elapsed().as_millis()
                             );
-                            record_peer(&registry, device);
-                            eprintln!(
-                                "peer emitted to frontend: +{} ms",
-                                started.elapsed().as_millis()
-                            );
+                            if record_peer(&registry, &gate, device) == PeerUpdate::Published {
+                                eprintln!(
+                                    "peer emitted to frontend: +{} ms",
+                                    started.elapsed().as_millis()
+                                );
+                            }
                         },
                     )
                     .await?;
@@ -566,14 +754,15 @@ async fn start_active_discovery(
                         eprintln!(
                             "HTTP peer found: {} alias={} +{} ms",
                             device.ip.as_deref().unwrap_or("unknown"),
-                            valid_remote_text(&device.alias, 128),
+                            remote_name(&device.alias, 128),
                             started.elapsed().as_millis(),
                         );
-                        record_peer(&registry, device);
-                        eprintln!(
-                            "peer emitted to frontend: +{} ms",
-                            started.elapsed().as_millis()
-                        );
+                        if record_peer(&registry, &gate, device) == PeerUpdate::Published {
+                            eprintln!(
+                                "peer emitted to frontend: +{} ms",
+                                started.elapsed().as_millis()
+                            );
+                        }
                     })
                     .await?;
                 eprintln!("HTTP scan finished: +{} ms", started.elapsed().as_millis());
@@ -610,6 +799,171 @@ async fn start_active_discovery(
     }
 }
 
+const MAX_TRANSFER_FILES: usize = 10_000;
+const MAX_PREPARE_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+// Count the actual escaped JSON without allocating an oversized body.
+#[derive(Default)]
+struct OfferSize(usize);
+
+impl Write for OfferSize {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let total = self
+            .0
+            .checked_add(bytes.len())
+            .filter(|n| *n <= MAX_PREPARE_BODY_BYTES)
+            .ok_or_else(|| io::Error::other("Transfer offer exceeds 2 MiB limit"))?;
+        self.0 = total;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn check_offer_size(identity: &DeviceInfo, files: &HashMap<FileId, FileMetadata>) -> Result<()> {
+    #[derive(serde::Serialize)]
+    struct Offer<'a> {
+        info: &'a DeviceInfo,
+        files: &'a HashMap<FileId, FileMetadata>,
+    }
+    serde_json::to_writer(
+        OfferSize::default(),
+        &Offer {
+            info: identity,
+            files,
+        },
+    )?;
+    Ok(())
+}
+
+// Dropping a cancelled async preparation also tells its blocking walker to
+// stop. Dropping a spawn_blocking JoinHandle alone does not stop that work.
+struct ScanCancellation(Arc<AtomicBool>);
+impl Drop for ScanCancellation {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+struct OutgoingFiles {
+    sources: HashMap<String, PathBuf>,
+    metadata: HashMap<FileId, FileMetadata>,
+    offer_size: OfferSize,
+}
+
+impl OutgoingFiles {
+    fn add_file(&mut self, path: PathBuf, name: String) -> Result<()> {
+        validate_remote_file_name(&name)?;
+        if self.metadata.len() >= MAX_TRANSFER_FILES {
+            return Err(anyhow!("Transfer exceeds maximum limit of 10,000 files"));
+        }
+        // Check readability now and never block on a raced-in FIFO or follow a
+        // raced-in leaf symlink. Upload still streams the file without caching it.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+            .with_context(|| format!("Cannot read selected file {}", path.display()))?;
+        let file_meta = file.metadata()?;
+        if !file_meta.is_file() {
+            return Err(anyhow!("Selected entry is not a regular file"));
+        }
+        let id = FileId::new();
+        let meta = FileMetadata {
+            id: id.clone(),
+            file_name: name,
+            size: file_meta.len(),
+            file_type: localsend_rs::core::file::get_mime_type(&path),
+            sha256: None,
+            preview: None,
+            metadata: None,
+        };
+        // Include keys, punctuation and escaping. This bounds accumulation
+        // during traversal; check_offer_size includes the identity/envelope.
+        if !self.metadata.is_empty() {
+            self.offer_size.write_all(b",")?;
+        }
+        serde_json::to_writer(&mut self.offer_size, &id)?;
+        self.offer_size.write_all(b":")?;
+        serde_json::to_writer(&mut self.offer_size, &meta)?;
+        self.sources.insert(id.as_str().to_string(), path);
+        self.metadata.insert(id, meta);
+        Ok(())
+    }
+}
+
+fn collect_directory_files(
+    current: &Path,
+    prefix: &str,
+    depth: usize,
+    files: &mut OutgoingFiles,
+    cancelled: &AtomicBool,
+) -> Result<()> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(anyhow!("Directory scan cancelled"));
+    }
+    if depth > MAX_REMOTE_DIRECTORY_DEPTH {
+        return Err(anyhow!("Folder depth exceeds limit of 32 levels"));
+    }
+    validate_remote_file_name(&format!("{prefix}/x"))?;
+    for entry in std::fs::read_dir(current)
+        .with_context(|| format!("Cannot read selected folder {}", current.display()))?
+    {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(anyhow!("Directory scan cancelled"));
+        }
+        let entry = entry.context("Cannot read folder entry")?;
+        let file_type = entry.file_type().context("Cannot inspect folder entry")?;
+        // Deliberately skip links inside a selected tree; never follow them.
+        if file_type.is_symlink() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let file_name = file_name.to_str().context("File name is not valid UTF-8")?;
+        let relative_name = format!("{prefix}/{file_name}");
+        if file_type.is_dir() {
+            collect_directory_files(&entry.path(), &relative_name, depth + 1, files, cancelled)?;
+        } else if file_type.is_file() {
+            files.add_file(entry.path(), relative_name)?;
+        } else {
+            return Err(anyhow!("Selected folder contains an unsupported entry"));
+        }
+    }
+    Ok(())
+}
+
+fn collect_outgoing_files(paths: Vec<String>, cancelled: &AtomicBool) -> Result<OutgoingFiles> {
+    let mut files = OutgoingFiles::default();
+    for raw in paths {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(anyhow!("Directory scan cancelled"));
+        }
+        let selected = PathBuf::from(raw);
+        // Explicit top-level links are resolved once; links encountered while
+        // traversing the selected tree are skipped by collect_directory_files.
+        let path = std::fs::canonicalize(&selected).context("Selected path is unavailable")?;
+        let meta = std::fs::symlink_metadata(&path)?;
+        let name = selected
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("Selected path has no valid UTF-8 name")?;
+        if meta.is_dir() {
+            collect_directory_files(&path, name, 1, &mut files, cancelled)?;
+        } else if meta.is_file() {
+            files.add_file(path, name.to_string())?;
+        } else {
+            return Err(anyhow!("Selected entry is not a regular file or folder"));
+        }
+    }
+    if files.metadata.is_empty() {
+        return Err(anyhow!("No transferable files selected"));
+    }
+    Ok(files)
+}
+
 // Identity, target, payload, authorization and cancellation are independent
 // parts of one transfer operation; grouping them would only move this contract
 // into a single-use parameter struct.
@@ -633,14 +987,20 @@ async fn send_payload(
     // a `certificate required` alert before the first request is answered.
     let client = if target.protocol == Protocol::Https {
         LocalSendClient::with_trust_policy_and_identity(
-            identity,
+            identity.clone(),
             TlsTrustPolicy::new([target.fingerprint.clone()]),
             &certificate,
         )?
     } else {
-        LocalSendClient::new(identity)
+        LocalSendClient::new(identity.clone())
     };
-    let _ = client.register(&target).await;
+    tokio::select! {
+        _ = client.register(&target) => {},
+        _ = &mut cancel_rx => {
+            emit(json!({"event":"outgoing_cancelled","transferId":transfer_id}));
+            return Ok(SendPayloadOutcome::Finished);
+        }
+    }
     let mut metadata = HashMap::new();
     let mut sources: HashMap<String, PathBuf> = HashMap::new();
     let mut text_source = None;
@@ -669,24 +1029,35 @@ async fn send_payload(
         if paths.is_empty() {
             return Err(anyhow!("no files selected"));
         }
-        for raw in paths {
-            let path = PathBuf::from(raw);
-            if !path.is_file() {
-                return Err(anyhow!("file is unavailable"));
+        let cancellation = ScanCancellation(Arc::new(AtomicBool::new(false)));
+        let cancelled = cancellation.0.clone();
+        let scan = tokio::task::spawn_blocking(move || collect_outgoing_files(paths, &cancelled));
+        let files = tokio::select! {
+            result = scan => result.context("Directory scan failed")??,
+            _ = &mut cancel_rx => {
+                emit(json!({"event":"outgoing_cancelled","transferId":transfer_id}));
+                return Ok(SendPayloadOutcome::Finished);
             }
-            let meta = build_file_metadata(&path).await?;
-            sources.insert(meta.id.as_str().to_string(), path);
-            metadata.insert(meta.id.clone(), meta);
-        }
+        };
+        sources = files.sources;
+        metadata = files.metadata;
     }
-    let total: u64 = metadata.values().map(|f| f.size).sum();
+    check_offer_size(&identity, &metadata)?;
+    let total = metadata
+        .values()
+        .try_fold(0u64, |total, file| total.checked_add(file.size))
+        .ok_or_else(|| anyhow!("Transfer total size overflow"))?;
     let summary = metadata
         .values()
         .next()
         .map(|f| f.file_name.clone())
         .unwrap_or_default();
+    let file_names: HashMap<FileId, String> = metadata
+        .iter()
+        .map(|(id, f)| (id.clone(), f.file_name.clone()))
+        .collect();
     emit(
-        json!({"event":"outgoing_preparing","transferId":transfer_id,"name":summary,"count":metadata.len(),"total":total,"target":valid_remote_text(&target.alias,128)}),
+        json!({"event":"outgoing_preparing","transferId":transfer_id,"name":summary,"count":metadata.len(),"total":total,"target":remote_name(&target.alias, 128)}),
     );
     let prepared_result = tokio::select! {
         result = client.prepare_upload(&target, metadata, pin.as_deref()) => result,
@@ -704,8 +1075,11 @@ async fn send_payload(
         return Ok(SendPayloadOutcome::Finished);
     }
     let mut completed = 0u64;
-    for (file_id, token) in &prepared.files {
+    let mut file_entries: Vec<_> = prepared.files.iter().collect();
+    file_entries.sort_by_key(|(id, _)| file_names.get(id).map(|s| s.as_str()).unwrap_or_default());
+    for (file_id, token) in file_entries {
         let path = sources.get(file_id.as_str()).cloned();
+        let file_name = file_names.get(file_id).cloned().unwrap_or_default();
         let text_bytes = if path.is_some() {
             None
         } else {
@@ -724,8 +1098,15 @@ async fn send_payload(
         let base = completed;
         let alias = target.alias.clone();
         let id = transfer_id.clone();
-        let last_emit = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
+        let current_name = file_name.clone();
+        // Emit an immediate event when starting each file so the UI updates
+        // the active file name without waiting for the progress throttle window.
+        emit(
+            json!({"event":"outgoing_progress","transferId":id,"name":current_name,"bytes":base,"total":total,"target":alias}),
+        );
+        let last_emit = Arc::new(Mutex::new(Instant::now()));
         let progress_clock = last_emit.clone();
+        let progress_name = current_name.clone();
         let progress = Some(Box::new(move |sent, _, _| {
             let mut last = progress_clock.lock().unwrap();
             if base + sent < total && last.elapsed() < Duration::from_millis(75) {
@@ -733,7 +1114,7 @@ async fn send_payload(
             }
             *last = Instant::now();
             emit(
-                json!({"event":"outgoing_progress","transferId":id,"bytes":base+sent,"total":total,"target":alias}),
+                json!({"event":"outgoing_progress","transferId":id,"name":progress_name,"bytes":base+sent,"total":total,"target":alias}),
             );
         }) as ProgressCallback);
         let upload: Pin<Box<dyn Future<Output = localsend_rs::error::Result<()>> + Send + '_>> =
@@ -768,27 +1149,6 @@ async fn send_payload(
     }
     emit(json!({"event":"outgoing_done","transferId":transfer_id,"target":target.alias}));
     Ok(SendPayloadOutcome::Finished)
-}
-
-fn xdg_download_dir(home: &Path) -> PathBuf {
-    if let Ok(value) = std::env::var("XDG_DOWNLOAD_DIR") {
-        return PathBuf::from(value);
-    }
-    let config = std::env::var("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| home.join(".config"))
-        .join("user-dirs.dirs");
-    if let Ok(text) = std::fs::read_to_string(config) {
-        for line in text.lines() {
-            if let Some(raw) = line.strip_prefix("XDG_DOWNLOAD_DIR=") {
-                let value = raw
-                    .trim_matches('"')
-                    .replace("$HOME", &home.to_string_lossy());
-                return PathBuf::from(value);
-            }
-        }
-    }
-    home.join("Downloads")
 }
 
 fn is_nearby_partial_name(name: &str) -> bool {
@@ -884,9 +1244,7 @@ async fn main() -> Result<()> {
     let home = PathBuf::from(std::env::var("HOME").context("HOME is not set")?);
     let state_dir = settings::state_dir(&home);
     let settings_path = state_dir.join("settings.json");
-    let mut receiver_settings = match settings::ensure_private_state_dir(&state_dir)
-        .and_then(|_| settings::load(&settings_path))
-    {
+    let mut receiver_settings = match settings::load(&settings_path) {
         Ok(settings) => settings,
         Err(error) => {
             emit(json!({
@@ -897,7 +1255,7 @@ async fn main() -> Result<()> {
             return Err(error.context("receiver security settings unavailable"));
         }
     };
-    let download_dir = xdg_download_dir(&home);
+    let download_dir = downloads::download_dir(&home);
     tokio::fs::create_dir_all(&download_dir)
         .await
         .context("download destination unavailable")?;
@@ -941,6 +1299,7 @@ async fn main() -> Result<()> {
     };
     let identity = server.device().clone();
     let registry = Arc::new(Mutex::new(HashMap::<String, Peer>::new()));
+    let gate = Arc::new(Mutex::new(PeerGate::new(Instant::now())));
     let (peer_tx, mut peer_rx) = mpsc::unbounded_channel::<DeviceInfo>();
     let mut passive =
         MulticastDiscovery::new_with_device_and_tls_identity(identity.clone(), certificate.clone());
@@ -959,6 +1318,13 @@ async fn main() -> Result<()> {
     let pending = Arc::new(Mutex::new(HashMap::<String, PendingRequest>::new()));
     let pending_events = pending.clone();
     let peer_events = peer_tx.clone();
+    // A receive cancelled here leaves nothing behind. The receiver publishes a
+    // file and reports it under the lock a cancel needs, so every saved file
+    // is reported before SessionCancelled.
+    let discard_requests = Arc::new(Mutex::new(HashSet::<String>::new()));
+    let discard_events = discard_requests.clone();
+    let save_dir = canonical_download.clone();
+    let mut received = received::ReceivedFiles::new(save_dir.clone());
     tokio::spawn(async move {
         while let Some(event) = events.recv().await {
             match event {
@@ -967,10 +1333,10 @@ async fn main() -> Result<()> {
                 }
                 ServerEvent::TransferRequest(request) => {
                     let id = request.request_id().to_string();
-                    let sender = valid_remote_text(&request.sender().alias, 128);
-                    let mut files: Vec<Value> = request.files().values().map(|f| json!({"id":f.id,"name":valid_remote_text(&f.file_name,255),"size":f.size,"type":valid_remote_text(&f.file_type,128),"preview":f.preview.as_deref().map(|v|valid_remote_text(v,4096))})).collect();
+                    let sender = remote_name(&request.sender().alias, 128);
+                    let mut files: Vec<Value> = request.files().values().map(|f| json!({"id":f.id,"name":remote_name(&f.file_name, 255),"size":f.size,"type":valid_remote_text(&f.file_type,128),"preview":f.preview.as_deref().map(|v|valid_remote_text(v,4096))})).collect();
                     files.sort_by_key(|f| f["name"].as_str().unwrap_or("").to_owned());
-                    let total = request.files().values().map(|f| f.size).sum::<u64>();
+                    let total = offered_bytes(request.files().values().map(|f| f.size));
                     pending_events.lock().unwrap().insert(id.clone(), request);
                     emit(
                         json!({"event":"incoming_request","requestId":id,"sender":sender,"files":files,"total":total}),
@@ -985,7 +1351,7 @@ async fn main() -> Result<()> {
                     text,
                     sender_alias,
                 } => emit(
-                    json!({"event":"incoming_text","sessionId":session_id,"sender":valid_remote_text(&sender_alias,128),"text":valid_remote_text(&text,1_048_576)}),
+                    json!({"event":"incoming_text","sessionId":session_id,"sender":remote_name(&sender_alias, 128),"text":valid_remote_text(&text,1_048_576)}),
                 ),
                 ServerEvent::FileReceiveProgress {
                     session_id,
@@ -995,9 +1361,12 @@ async fn main() -> Result<()> {
                     total_bytes,
                     file_count,
                     ..
-                } => emit(
-                    json!({"event":"incoming_progress","sessionId":session_id,"name":valid_remote_text(&file_name,255),"sender":valid_remote_text(&sender_alias,128),"bytes":bytes_received,"total":total_bytes,"count":file_count}),
-                ),
+                } => {
+                    received.note_upload(session_id.as_str(), &file_name);
+                    emit(
+                        json!({"event":"incoming_progress","sessionId":session_id,"name":remote_name(&file_name, 255),"sender":remote_name(&sender_alias, 128),"bytes":bytes_received,"total":total_bytes,"count":file_count}),
+                    );
+                }
                 ServerEvent::FileReceived {
                     session_id,
                     path,
@@ -1005,21 +1374,38 @@ async fn main() -> Result<()> {
                     sender_alias,
                     size,
                     ..
-                } => emit(
-                    json!({"event":"file_received","sessionId":session_id,"path":path,"name":valid_remote_text(&file_name,255),"sender":valid_remote_text(&sender_alias,128),"size":size}),
-                ),
+                } => {
+                    received.note_saved(session_id.as_str(), path.clone());
+                    emit(
+                        json!({"event":"file_received","sessionId":session_id,"path":path,"name":remote_name(&file_name, 255),"sender":remote_name(&sender_alias, 128),"size":size}),
+                    );
+                }
                 ServerEvent::SessionCompleted { session_id } => {
+                    received.finish(session_id.as_str());
                     emit(json!({"event":"incoming_done","sessionId":session_id}))
                 }
                 ServerEvent::SessionCancelled { session_id } => {
+                    let files = received.finish(session_id.as_str());
+                    if discard_events.lock().unwrap().remove(session_id.as_str()) {
+                        let save_dir = save_dir.clone();
+                        let cleanup = tokio::task::spawn_blocking(move || {
+                            received::discard(&save_dir, files)
+                        });
+                        if let Err(error) = cleanup.await {
+                            eprintln!("could not clean up a cancelled receive: {error}");
+                        }
+                    }
                     emit(json!({"event":"incoming_cancelled","sessionId":session_id}))
                 }
                 ServerEvent::SessionFailed {
                     session_id,
                     message,
-                } => emit(
-                    json!({"event":"incoming_failed","sessionId":session_id,"message":message}),
-                ),
+                } => {
+                    received.finish(session_id.as_str());
+                    emit(
+                        json!({"event":"incoming_failed","sessionId":session_id,"code":receive_failure_code(&message),"message":message}),
+                    );
+                }
                 _ => {}
             }
         }
@@ -1030,18 +1416,24 @@ async fn main() -> Result<()> {
     let mut outgoing: Option<OutgoingControl> = None;
     let (out_done_tx, mut out_done_rx) = mpsc::unbounded_channel::<OutgoingDone>();
     let mut expiry = tokio::time::interval(Duration::from_secs(5));
+    let mut peer_flush = tokio::time::interval(PEER_FLUSH_INTERVAL);
     loop {
         tokio::select! {
             _ = expiry.tick() => { let snapshot=expire_and_snapshot(&registry); if discovery.is_some(){emit(json!({"event":"peer_snapshot","devices":snapshot}));} }
+            _ = peer_flush.tick() => if gate.lock().unwrap().take_pending_snapshot() {
+                emit(json!({"event":"peer_snapshot","devices":expire_and_snapshot(&registry)}));
+            },
             Some(device) = peer_rx.recv() => {
-                if let Some(control) = discovery.as_ref() {
+                let ip = device.ip.clone();
+                if record_peer(&registry,&gate,device) == PeerUpdate::Published
+                    && let Some(control) = discovery.as_ref()
+                {
                     eprintln!(
                         "peer discovered via multicast: +{} ms ({})",
                         control.started.elapsed().as_millis(),
-                        device.ip.as_deref().unwrap_or("unknown")
+                        ip.as_deref().unwrap_or("unknown")
                     );
                 }
-                record_peer(&registry,device)
             },
             Some(done) = out_done_rx.recv() => if outgoing.as_ref().is_some_and(|o|o.id==done.id) {
                 outgoing=None;
@@ -1049,56 +1441,57 @@ async fn main() -> Result<()> {
             },
             line = lines.next_line() => {
                 let Some(line)=line? else {break};
-                let CommandLine::Line(line)=line else {emit(json!({"event":"error","message":"Backend command exceeds 2 MiB limit"}));continue;};
-                let command: Command = match serde_json::from_slice(&line) { Ok(v)=>v, Err(_)=>{emit(json!({"event":"error","message":"Invalid backend command"}));continue;} };
+                let CommandLine::Line(line)=line else {emit(json!({"event":"error","code":"command_too_long","message":"Backend command exceeds 2 MiB limit"}));continue;};
+                let command: Command = match serde_json::from_slice(&line) { Ok(v)=>v, Err(_)=>{emit(json!({"event":"error","code":"invalid_command","message":"Invalid backend command"}));continue;} };
                 match command {
                     Command::DiscoveryStart { force_full } => {
                         if force_full && let Some(control)=discovery.take(){let _=control.stop.send(());}
-                        if discovery.is_none() { discovery=Some(start_active_discovery(passive.clone(),identity.clone(),certificate.clone(),registry.clone(),force_full).await); }
+                        if discovery.is_none() { discovery=Some(start_active_discovery(passive.clone(),identity.clone(),certificate.clone(),registry.clone(),gate.clone(),force_full).await); }
                     },
                     Command::DiscoveryStop => if let Some(control)=discovery.take(){let _=control.stop.send(());},
                     Command::Accept { request_id } => { let ok=pending.lock().unwrap().remove(&request_id).is_some_and(|req|req.accept()); emit(if ok {json!({"event":"incoming_accepted","requestId":request_id})} else {json!({"event":"incoming_expired","requestId":request_id})}); },
                     Command::Decline { request_id } => { let ok=pending.lock().unwrap().remove(&request_id).is_some_and(|req|req.decline()); emit(if ok {json!({"event":"incoming_declined","requestId":request_id})} else {json!({"event":"incoming_expired","requestId":request_id})}); },
                     Command::SendFiles { transfer_id,device,paths,pin } => {
-                        if outgoing.is_some(){emit(json!({"event":"outgoing_failed","transferId":transfer_id,"message":"Another transfer is already active"}));continue;}
-                        if !valid_outgoing_pin(pin.as_deref()){emit(json!({"event":"outgoing_failed","transferId":transfer_id,"message":"Invalid receiver PIN"}));continue;}
+                        if outgoing.is_some(){emit(json!({"event":"outgoing_failed","transferId":transfer_id,"code":"busy","message":"Another transfer is already active"}));continue;}
+                        if !valid_outgoing_pin(pin.as_deref()){emit(json!({"event":"outgoing_failed","transferId":transfer_id,"code":"invalid_pin","message":"Invalid receiver PIN"}));continue;}
                         let (tx,rx)=oneshot::channel(); outgoing=Some(OutgoingControl{id:transfer_id.clone(),cancel:tx});
                         let (identity,certificate,done)=(identity.clone(),certificate.clone(),out_done_tx.clone()); tokio::spawn(async move {
                             let event=match send_payload(transfer_id.clone(),identity,certificate,device,paths,None,pin,rx).await {
                                 Ok(SendPayloadOutcome::Finished)=>None,
                                 Ok(SendPayloadOutcome::PinRequired)=>Some(json!({"event":"outgoing_pin_required","transferId":transfer_id})),
                                 Ok(SendPayloadOutcome::InvalidPin)=>Some(json!({"event":"outgoing_invalid_pin","transferId":transfer_id})),
-                                Err(error)=>Some(json!({"event":"outgoing_failed","transferId":transfer_id,"message":human_error(&error)})),
+                                Err(error)=>{let (code,message)=classify_error(&error);Some(json!({"event":"outgoing_failed","transferId":transfer_id,"code":code,"message":message}))},
                             };
                             let _=done.send(OutgoingDone{id:transfer_id,event});
                         });
                     }
                     Command::SendText { transfer_id,device,text,pin } => {
-                        if outgoing.is_some(){emit(json!({"event":"outgoing_failed","transferId":transfer_id,"message":"Another transfer is already active"}));continue;}
-                        if !outgoing_text_within_limit(&text){emit(json!({"event":"outgoing_failed","transferId":transfer_id,"message":"Text is too large (maximum 1 MiB)"}));continue;}
-                        if !valid_outgoing_pin(pin.as_deref()){emit(json!({"event":"outgoing_failed","transferId":transfer_id,"message":"Invalid receiver PIN"}));continue;}
+                        if outgoing.is_some(){emit(json!({"event":"outgoing_failed","transferId":transfer_id,"code":"busy","message":"Another transfer is already active"}));continue;}
+                        if !outgoing_text_within_limit(&text){emit(json!({"event":"outgoing_failed","transferId":transfer_id,"code":"text_too_large","message":"Text is too large (maximum 1 MiB)"}));continue;}
+                        if !valid_outgoing_pin(pin.as_deref()){emit(json!({"event":"outgoing_failed","transferId":transfer_id,"code":"invalid_pin","message":"Invalid receiver PIN"}));continue;}
                         let (tx,rx)=oneshot::channel(); outgoing=Some(OutgoingControl{id:transfer_id.clone(),cancel:tx});
                         let (identity,certificate,done)=(identity.clone(),certificate.clone(),out_done_tx.clone()); tokio::spawn(async move {
                             let event=match send_payload(transfer_id.clone(),identity,certificate,device,vec![],Some(text),pin,rx).await {
                                 Ok(SendPayloadOutcome::Finished)=>None,
                                 Ok(SendPayloadOutcome::PinRequired)=>Some(json!({"event":"outgoing_pin_required","transferId":transfer_id})),
                                 Ok(SendPayloadOutcome::InvalidPin)=>Some(json!({"event":"outgoing_invalid_pin","transferId":transfer_id})),
-                                Err(error)=>Some(json!({"event":"outgoing_failed","transferId":transfer_id,"message":human_error(&error)})),
+                                Err(error)=>{let (code,message)=classify_error(&error);Some(json!({"event":"outgoing_failed","transferId":transfer_id,"code":code,"message":message}))},
                             };
                             let _=done.send(OutgoingDone{id:transfer_id,event});
                         });
                     }
                     Command::CancelOutgoing { transfer_id } => if outgoing.as_ref().is_some_and(|o|o.id==transfer_id) && let Some(control)=outgoing.take(){let _=control.cancel.send(());},
+                    Command::CancelIncoming { session_id } => { discard_requests.lock().unwrap().insert(session_id.clone()); if !server.cancel_session(&session_id).await { discard_requests.lock().unwrap().remove(&session_id); } },
                     Command::SetIncomingPin { pin } => {
                         match update_incoming_pin(&mut server,&settings_path,&mut receiver_settings,Some(pin)).await {
                             Ok(())=>emit(json!({"event":"incoming_pin_state","enabled":true})),
-                            Err(_)=>emit(json!({"event":"incoming_pin_update_failed","message":"Unable to update incoming PIN"})),
+                            Err(_)=>emit(json!({"event":"incoming_pin_update_failed","code":"pin_update_failed","message":"Unable to update incoming PIN"})),
                         }
                     },
                     Command::DisableIncomingPin => {
                         match update_incoming_pin(&mut server,&settings_path,&mut receiver_settings,None).await {
                             Ok(())=>emit(json!({"event":"incoming_pin_state","enabled":false})),
-                            Err(_)=>emit(json!({"event":"incoming_pin_update_failed","message":"Unable to update incoming PIN"})),
+                            Err(_)=>emit(json!({"event":"incoming_pin_update_failed","code":"pin_update_failed","message":"Unable to update incoming PIN"})),
                         }
                     },
                     Command::Shutdown => break,
@@ -1114,6 +1507,11 @@ async fn main() -> Result<()> {
     }
     passive.stop();
     drop(server);
+    // A receive interrupted by turning Nearby off cannot resume, so its partial
+    // file goes now rather than at a start at least a day later.
+    if let Err(error) = cleanup_stale_partial_files(&canonical_download, Duration::ZERO).await {
+        eprintln!("could not remove partial files: {error:#}");
+    }
     Ok(())
 }
 
@@ -1242,6 +1640,157 @@ mod tests {
         assert_eq!(reader.next_line().await.unwrap(), None);
     }
 
+    fn test_gate() -> Arc<Mutex<PeerGate>> {
+        Arc::new(Mutex::new(PeerGate::new(Instant::now())))
+    }
+
+    fn peer(fingerprint: &str, protocol: Protocol, ip: &str) -> DeviceInfo {
+        let mut device = DeviceInfo::new("Phone".into(), 53317, protocol);
+        device.fingerprint = fingerprint.into();
+        device.ip = Some(ip.into());
+        device
+    }
+
+    #[test]
+    fn repeated_announcements_of_an_unchanged_peer_publish_once() {
+        let (registry, gate) = (Arc::new(Mutex::new(HashMap::new())), test_gate());
+        let device = peer("phone", Protocol::Https, "192.168.1.20");
+        assert_eq!(
+            record_peer(&registry, &gate, device.clone()),
+            PeerUpdate::Published
+        );
+        for _ in 0..1_000 {
+            assert_eq!(
+                record_peer(&registry, &gate, device.clone()),
+                PeerUpdate::Refreshed,
+                "an unchanged peer must not be re-sent to the shell"
+            );
+        }
+        let mut renamed = device;
+        renamed.alias = "Renamed".into();
+        assert_eq!(
+            record_peer(&registry, &gate, renamed),
+            PeerUpdate::Published
+        );
+    }
+
+    #[test]
+    fn a_flood_of_new_identities_is_coalesced_into_snapshots() {
+        let (registry, gate) = (Arc::new(Mutex::new(HashMap::new())), test_gate());
+        let published = (0..1_000)
+            .map(|index| {
+                record_peer(
+                    &registry,
+                    &gate,
+                    peer(&format!("flood-{index}"), Protocol::Http, "192.168.1.66"),
+                )
+            })
+            .filter(|update| *update == PeerUpdate::Published)
+            .count();
+        assert!(
+            published <= PEER_EVENT_BURST as usize + 1,
+            "1000 new identities published {published} frontend events"
+        );
+        assert!(gate.lock().unwrap().take_pending_snapshot());
+        assert!(
+            !gate.lock().unwrap().take_pending_snapshot(),
+            "one snapshot covers every deferred update"
+        );
+        assert_eq!(registry.lock().unwrap().len(), MAX_PEERS);
+    }
+
+    #[test]
+    fn peer_event_budget_refills_over_time() {
+        let start = Instant::now();
+        let mut gate = PeerGate::new(start);
+        for _ in 0..PEER_EVENT_BURST as usize {
+            assert!(gate.take_event(start));
+        }
+        assert!(!gate.take_event(start));
+        assert!(gate.take_event(start + Duration::from_millis(100)));
+        assert!(!gate.take_event(start + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn plain_http_cannot_take_over_a_known_https_fingerprint() {
+        let (registry, gate) = (Arc::new(Mutex::new(HashMap::new())), test_gate());
+        record_peer(
+            &registry,
+            &gate,
+            peer("phone", Protocol::Https, "192.168.1.20"),
+        );
+        assert_eq!(
+            record_peer(
+                &registry,
+                &gate,
+                peer("phone", Protocol::Http, "192.168.1.66")
+            ),
+            PeerUpdate::Rejected,
+            "an HTTP claim would send files unencrypted to an unauthenticated address"
+        );
+        let stored = registry.lock().unwrap()["phone"].device.clone();
+        assert_eq!(stored.protocol, Protocol::Https);
+        assert_eq!(stored.ip.as_deref(), Some("192.168.1.20"));
+
+        // The identity stays protected after the peer itself has expired.
+        registry.lock().unwrap().clear();
+        assert_eq!(
+            record_peer(
+                &registry,
+                &gate,
+                peer("phone", Protocol::Http, "192.168.1.66")
+            ),
+            PeerUpdate::Rejected
+        );
+
+        // HTTPS from a new address is still the same pinned identity.
+        assert_eq!(
+            record_peer(
+                &registry,
+                &gate,
+                peer("phone", Protocol::Https, "192.168.1.21")
+            ),
+            PeerUpdate::Published
+        );
+    }
+
+    #[test]
+    fn an_http_peer_can_be_upgraded_to_https() {
+        let (registry, gate) = (Arc::new(Mutex::new(HashMap::new())), test_gate());
+        record_peer(
+            &registry,
+            &gate,
+            peer("laptop", Protocol::Http, "192.168.1.30"),
+        );
+        assert_eq!(
+            record_peer(
+                &registry,
+                &gate,
+                peer("laptop", Protocol::Https, "192.168.1.30")
+            ),
+            PeerUpdate::Published
+        );
+        assert_eq!(
+            registry.lock().unwrap()["laptop"].device.protocol,
+            Protocol::Https
+        );
+    }
+
+    #[test]
+    fn remembered_https_fingerprints_are_bounded() {
+        let mut gate = PeerGate::new(Instant::now());
+        for index in 0..=MAX_HTTPS_FINGERPRINTS {
+            gate.admits(&peer(
+                &format!("tls-{index}"),
+                Protocol::Https,
+                "192.168.1.2",
+            ));
+        }
+        assert_eq!(gate.https_fingerprints.len(), MAX_HTTPS_FINGERPRINTS);
+        assert!(gate.admits(&peer("tls-0", Protocol::Http, "192.168.1.2")));
+        assert!(!gate.admits(&peer("tls-1", Protocol::Http, "192.168.1.2")));
+    }
+
     #[test]
     fn peer_registry_keeps_valid_and_expires_stale() {
         let d = DeviceInfo::new("Phone".into(), 53317, Protocol::Http);
@@ -1277,13 +1826,13 @@ mod tests {
 
         let mut refreshed = DeviceInfo::new("Refreshed".into(), 53317, Protocol::Http);
         refreshed.fingerprint = "peer-001".into();
-        record_peer(&registry, refreshed);
+        record_peer(&registry, &test_gate(), refreshed);
         assert_eq!(registry.lock().unwrap().len(), MAX_PEERS);
         assert!(registry.lock().unwrap().contains_key("peer-000"));
 
         let mut newcomer = DeviceInfo::new("New peer".into(), 53317, Protocol::Http);
         newcomer.fingerprint = "peer-new".into();
-        record_peer(&registry, newcomer);
+        record_peer(&registry, &test_gate(), newcomer);
         let peers = registry.lock().unwrap();
         assert_eq!(peers.len(), MAX_PEERS);
         assert!(!peers.contains_key("peer-000"));
@@ -1291,15 +1840,309 @@ mod tests {
         assert!(peers.contains_key("peer-new"));
     }
     #[test]
-    fn xdg_downloads_parsing_falls_back() {
-        assert!(xdg_download_dir(Path::new("/tmp/home")).is_absolute());
-    }
-    #[test]
     fn partial_cleanup_pattern_is_strict() {
         assert!(is_nearby_partial_name(".nearby-session-file.part"));
         assert!(!is_nearby_partial_name("nearby-session-file.part"));
         assert!(!is_nearby_partial_name(".nearby-session-file.txt"));
         assert!(!is_nearby_partial_name("notes.part"));
+    }
+
+    #[tokio::test]
+    async fn folders_transfer_over_http_and_pinned_https_with_nested_collisions() {
+        for protocol in [Protocol::Http, Protocol::Https] {
+            let dir = folder_test_dir();
+            let source = dir.join("chosen");
+            let save = dir.join("received");
+            std::fs::create_dir_all(source.join("sub")).unwrap();
+            std::fs::create_dir(source.join("empty")).unwrap();
+            std::fs::create_dir(&save).unwrap();
+            std::fs::write(source.join("z.txt"), b"z").unwrap();
+            std::fs::write(source.join("sub/b.txt"), b"bb").unwrap();
+            std::fs::write(source.join("a.txt"), b"aaa").unwrap();
+            let receiver_certificate = generate_tls_certificate().unwrap();
+            let (mut server, mut events) = LocalSendServer::builder()
+                .alias("Receiver")
+                .port(0)
+                .save_dir(&save)
+                .protocol(protocol)
+                .tls_certificate(receiver_certificate.clone())
+                .pin("safe")
+                .auto_accept(true)
+                .build()
+                .await
+                .unwrap();
+            let mut target = server.device().clone();
+            target.ip = Some("127.0.0.1".into());
+            target.fingerprint = receiver_certificate.fingerprint;
+            for round in 0..2 {
+                let (cancel_tx, cancel_rx) = oneshot::channel();
+                let outcome = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    send_payload(
+                        format!("folder-{round}"),
+                        DeviceInfo::new("Sender".into(), 53317, protocol),
+                        generate_tls_certificate().unwrap(),
+                        target.clone(),
+                        vec![source.to_str().unwrap().into()],
+                        None,
+                        Some("safe".into()),
+                        cancel_rx,
+                    ),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(outcome, SendPayloadOutcome::Finished);
+                drop(cancel_tx);
+                let mut names = Vec::new();
+                loop {
+                    match tokio::time::timeout(Duration::from_secs(2), events.recv())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                    {
+                        ServerEvent::FileReceived { path, .. } => names.push(
+                            path.strip_prefix(&save)
+                                .unwrap()
+                                .to_str()
+                                .unwrap()
+                                .to_string(),
+                        ),
+                        ServerEvent::SessionCompleted { .. } => break,
+                        _ => {}
+                    }
+                }
+                let expected = if round == 0 {
+                    ["chosen/a.txt", "chosen/sub/b.txt", "chosen/z.txt"]
+                } else {
+                    [
+                        "chosen/a (1).txt",
+                        "chosen/sub/b (1).txt",
+                        "chosen/z (1).txt",
+                    ]
+                };
+                assert_eq!(names, expected);
+            }
+            assert_eq!(std::fs::read(save.join("chosen/sub/b.txt")).unwrap(), b"bb");
+            assert_eq!(
+                std::fs::read(save.join("chosen/sub/b (1).txt")).unwrap(),
+                b"bb"
+            );
+            assert!(!save.join("chosen/empty").exists());
+            assert!(std::fs::read_dir(&save).unwrap().all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".part")
+            }));
+            server.stop();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    fn folder_test_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nearby-folder-tests-{}", FileId::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn directory_scan_fails_on_unreadable_folders_and_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = folder_test_dir();
+        let missing = dir.join("missing");
+        let mut files = OutgoingFiles::default();
+        let cancelled = AtomicBool::new(false);
+        assert!(collect_directory_files(&missing, "folder", 1, &mut files, &cancelled).is_err());
+        let sub = dir.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let result = collect_directory_files(&dir, "folder", 1, &mut files, &cancelled);
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            result.is_err(),
+            "an unreadable folder must not silently disappear"
+        );
+        let file = dir.join("secret");
+        std::fs::write(&file, b"secret").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let result = collect_directory_files(&dir, "folder", 1, &mut files, &cancelled);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            result.is_err(),
+            "unreadable files must fail during preparation"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn directory_scan_rejects_hidden_names_non_utf8_and_special_files() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = folder_test_dir();
+        for name in [
+            std::ffi::OsString::from(".hidden"),
+            std::ffi::OsString::from_vec(vec![0xff]),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, b"data").unwrap();
+            assert!(
+                collect_outgoing_files(vec![dir.to_str().unwrap().into()], &AtomicBool::new(false))
+                    .is_err()
+            );
+            std::fs::remove_file(path).unwrap();
+        }
+        let fifo = dir.join("fifo");
+        let raw = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+        assert!(
+            collect_outgoing_files(vec![dir.to_str().unwrap().into()], &AtomicBool::new(false))
+                .is_err()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn directory_scan_obeys_depth_and_cancellation() {
+        let dir = folder_test_dir();
+        let mut files = OutgoingFiles::default();
+        let cancelled = AtomicBool::new(false);
+        assert!(collect_directory_files(&dir, "folder", 33, &mut files, &cancelled).is_err());
+        cancelled.store(true, Ordering::Relaxed);
+        assert!(collect_directory_files(&dir, "folder", 1, &mut files, &cancelled).is_err());
+        let flag = Arc::new(AtomicBool::new(false));
+        drop(ScanCancellation(flag.clone()));
+        assert!(flag.load(Ordering::Relaxed));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn explicit_top_level_directory_link_keeps_its_selected_name() {
+        let dir = folder_test_dir();
+        let real = dir.join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("a"), b"x").unwrap();
+        let link = dir.join("chosen");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let files =
+            collect_outgoing_files(vec![link.to_str().unwrap().into()], &AtomicBool::new(false))
+                .unwrap();
+        assert_eq!(
+            files.metadata.values().next().unwrap().file_name,
+            "chosen/a"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn accumulation_stops_at_the_serialized_offer_budget() {
+        let dir = folder_test_dir();
+        let path = dir.join("a");
+        std::fs::write(&path, b"x").unwrap();
+        let mut files = OutgoingFiles::default();
+        // Quotes expand in JSON, so a budget based on path length alone would
+        // permit an offer that the receiver's body limit rejects.
+        let name = "\"".repeat(250);
+        let mut rejected = false;
+        for _ in 0..MAX_TRANSFER_FILES {
+            if files.add_file(path.clone(), name.clone()).is_err() {
+                rejected = true;
+                break;
+            }
+        }
+        assert!(rejected);
+        assert!(files.metadata.len() < MAX_TRANSFER_FILES);
+        assert!(files.offer_size.0 <= MAX_PREPARE_BODY_BYTES);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn file_count_limit_applies_to_regular_files_too() {
+        let dir = folder_test_dir();
+        let path = dir.join("a");
+        std::fs::write(&path, b"x").unwrap();
+        let mut files = OutgoingFiles::default();
+        for _ in 0..MAX_TRANSFER_FILES {
+            files.add_file(path.clone(), "a".into()).unwrap();
+        }
+        assert!(files.add_file(path, "a".into()).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn offer_budget_counts_json_escaping_and_the_identity_envelope() {
+        let mut writer = OfferSize::default();
+        writer
+            .write_all(&vec![b'x'; MAX_PREPARE_BODY_BYTES])
+            .unwrap();
+        assert!(writer.write_all(b"x").is_err());
+        assert_eq!(writer.0, MAX_PREPARE_BODY_BYTES);
+        let mut writer = OfferSize::default();
+        assert!(serde_json::to_writer(&mut writer, &"\0".repeat(MAX_TEXT_BYTES)).is_err());
+        assert!(writer.0 <= MAX_PREPARE_BODY_BYTES);
+        let mut identity = DeviceInfo::new("Sender".into(), 53317, Protocol::Http);
+        identity.alias = "x".repeat(MAX_PREPARE_BODY_BYTES);
+        assert!(check_offer_size(&identity, &HashMap::new()).is_err());
+    }
+
+    #[test]
+    fn collect_directory_files_recursively_gathers_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "omarchy-nearby-collect-test-{}",
+            FileId::new().as_str()
+        ));
+        let sub = dir.join("sub");
+        let deep = sub.join("deep");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(dir.join("root.txt"), b"root").unwrap();
+        std::fs::write(sub.join("sub.txt"), b"sub").unwrap();
+        std::fs::write(deep.join("deep.txt"), b"deep").unwrap();
+
+        let mut files = OutgoingFiles::default();
+        collect_directory_files(&dir, "my_folder", 1, &mut files, &AtomicBool::new(false)).unwrap();
+
+        assert_eq!(files.metadata.len(), 3);
+        assert_eq!(files.sources.len(), 3);
+        let names: Vec<String> = files
+            .metadata
+            .values()
+            .map(|m| m.file_name.clone())
+            .collect();
+        assert!(names.contains(&"my_folder/root.txt".to_string()));
+        assert!(names.contains(&"my_folder/sub/sub.txt".to_string()));
+        assert!(names.contains(&"my_folder/sub/deep/deep.txt".to_string()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_directory_files_skips_symlinks() {
+        let dir = std::env::temp_dir().join(format!(
+            "omarchy-nearby-symlink-test-{}",
+            FileId::new().as_str()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("real.txt"), b"real").unwrap();
+
+        let outside =
+            std::env::temp_dir().join(format!("omarchy-nearby-outside-{}", FileId::new().as_str()));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"secret").unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, dir.join("link_dir")).unwrap();
+
+        let mut files = OutgoingFiles::default();
+        collect_directory_files(&dir, "folder", 1, &mut files, &AtomicBool::new(false)).unwrap();
+
+        assert_eq!(files.metadata.len(), 1);
+        assert_eq!(
+            files.metadata.values().next().unwrap().file_name,
+            "folder/real.txt"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[tokio::test]
@@ -1606,9 +2449,112 @@ mod tests {
     }
 
     #[test]
+    fn offered_size_cannot_wrap_around_to_look_small() {
+        let half = u64::MAX / 2 + 1;
+        assert_eq!(offered_bytes([half, half, 1024].into_iter()), u64::MAX);
+        assert_eq!(offered_bytes([1, 2, 3].into_iter()), 6);
+    }
+
+    #[test]
+    fn remote_names_cannot_change_how_they_read() {
+        assert_eq!(remote_name("factura\u{202E}fdp.exe", 255), "facturafdp.exe");
+        assert_eq!(
+            remote_name("a\u{2066}b\u{2069}c\u{200F}d\u{061C}e", 255),
+            "abcde"
+        );
+        assert_eq!(
+            remote_name("Bank\nwants\tto\u{2028}send\u{2029}", 255),
+            "Bankwantstosend"
+        );
+        assert_eq!(remote_name("Müller 東京 🎉", 255), "Müller 東京 🎉");
+        assert_eq!(remote_name(&"x".repeat(300), 128).chars().count(), 128);
+    }
+
+    #[test]
+    fn discovered_devices_reach_the_shell_with_safe_bounded_names() {
+        let mut device = DeviceInfo::new(
+            format!("Pho\u{202E}ne\n{}", "x".repeat(500)),
+            53317,
+            Protocol::Https,
+        );
+        device.device_model = Some("Mo\u{202E}del\n".into());
+        device.fingerprint = "abc".into();
+        let event = event_device(&device);
+        let alias = event["alias"].as_str().unwrap();
+        assert!(alias.starts_with("Phonexxx"));
+        assert_eq!(alias.chars().count(), 128);
+        assert_eq!(event["deviceModel"], "Model");
+        assert_eq!(event["fingerprint"], "abc", "the identity must stay exact");
+    }
+
+    #[test]
+    fn incoming_cancel_command_names_its_session() {
+        let raw = r#"{"command":"cancel_incoming","session_id":"rx-1"}"#;
+        assert!(matches!(
+            serde_json::from_str::<Command>(raw).unwrap(),
+            Command::CancelIncoming { session_id } if session_id == "rx-1"
+        ));
+    }
+
+    #[test]
     fn pin_rate_limit_has_a_specific_user_message() {
         let error = anyhow::Error::from(LocalSendError::RateLimited);
-        assert_eq!(human_error(&error), "Too many incorrect PIN attempts");
+        assert_eq!(
+            classify_error(&error),
+            ("rate_limited", "Too many incorrect PIN attempts")
+        );
+    }
+
+    #[test]
+    fn outgoing_failures_carry_a_code_the_shell_translates() {
+        for (cause, code) in [
+            ("transfer offer exceeds 2 MiB", "offer_too_large"),
+            ("Transfer exceeds 10,000 files", "too_many_files"),
+            ("folder exceeds 32 levels", "too_deep"),
+            ("Unsafe remote file name", "unsafe_path"),
+            ("file name is not valid UTF-8", "invalid_utf8"),
+            ("selected folders contain no transferable files", "no_files"),
+            ("folder contains an unsupported entry", "unsupported_entry"),
+            ("Permission denied (os error 13)", "permission_denied"),
+            ("cannot read /home/someone/a", "unreadable"),
+            ("Address already in use (os error 98)", "port_in_use"),
+            ("Connection refused (os error 111)", "device_unavailable"),
+            ("operation timed out", "timed_out"),
+            ("HTTP 403 Forbidden", "declined"),
+            ("HTTP 401 Unauthorized", "pin_required"),
+            ("network is down", "network_unavailable"),
+            ("something unexpected", "transfer_failed"),
+        ] {
+            assert_eq!(
+                classify_error(&anyhow!(cause.to_string())).0,
+                code,
+                "{cause}"
+            );
+        }
+    }
+
+    #[test]
+    fn receive_failures_carry_a_code_the_shell_translates() {
+        for (message, code) in [
+            ("No space left on device (os error 28)", "disk_full"),
+            ("Disk quota exceeded (os error 122)", "disk_full"),
+            ("Permission denied (os error 13)", "permission_denied"),
+            ("Read-only file system (os error 30)", "permission_denied"),
+            ("Unsafe symlink in remote path", "unsafe_path"),
+            (
+                "Received size did not match the request",
+                "integrity_failed",
+            ),
+            (
+                "Received file failed integrity validation",
+                "integrity_failed",
+            ),
+            ("Could not validate received file", "integrity_failed"),
+            ("Transfer timed out", "timed_out"),
+            ("Broken pipe (os error 32)", "transfer_failed"),
+        ] {
+            assert_eq!(receive_failure_code(message), code, "{message}");
+        }
     }
 
     #[tokio::test]
@@ -1984,7 +2930,7 @@ mod tests {
         )])));
         let mut moved = cached;
         moved.ip = Some("192.168.50.173".into());
-        record_peer(&registry, moved);
+        record_peer(&registry, &test_gate(), moved);
         assert_eq!(
             registry.lock().unwrap()[&fingerprint].device.ip.as_deref(),
             Some("192.168.50.173")

@@ -6,7 +6,13 @@ ROOT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 node "$ROOT_DIR/tests/model.test.js"
 node "$ROOT_DIR/tests/service-state.test.js"
 node "$ROOT_DIR/tests/panel-state.test.js"
+node "$ROOT_DIR/tests/i18n.test.js"
 "$ROOT_DIR/tests/qml.test.sh"
+
+# Upstream's helper distribution and received-file scripts, as CI runs them.
+for name in launcher helper-repair copy-file preview-image clipboard-image show-file; do
+  bash "$ROOT_DIR/tests/$name.test.sh"
+done
 
 # The updater test drives the real bin/nearby-update-helper, which install.sh
 # fetches and build.sh does not produce. A checkout without it is not a failure.

@@ -13,6 +13,8 @@ Panel {
   // once. A widget registering it would register it once per monitor.
   manageIpc: false
 
+  Strings { id: strings }
+
   // The host may replace moduleName with an instance id. Keep the manifest id
   // stable for registry lookups and filesystem paths.
   readonly property string manifestPluginId: "haseen.nearby-share"
@@ -41,6 +43,7 @@ Panel {
   readonly property color dim: Qt.darker(foreground, 1.4)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property color barIconColor: root.receiverEnabled ? barForeground : Qt.darker(barForeground, 1.55)
+  readonly property bool barIconActive: root.incoming !== null || root.viewState === "receiving" || root.viewState === "sending" || root.viewState === "pin"
 
   readonly property string deviceNameMode: engine ? engine.deviceNameMode : "hostname"
   readonly property string customDeviceName: engine ? engine.customDeviceName : ""
@@ -54,12 +57,30 @@ Panel {
   readonly property var devices: engine ? engine.devices : []
   readonly property var selectedDevice: engine ? engine.selectedDevice : null
   readonly property string viewState: engine ? engine.viewState : "nearby"
-  readonly property string statusText: engine ? engine.statusText : "Nearby engine is not loaded."
-  readonly property string errorText: engine ? engine.errorText : "Nearby engine is not loaded."
+  readonly property string statusText: engine ? engine.statusText : strings.t("engine.notLoaded")
+  readonly property string errorText: engine ? engine.errorText : strings.t("engine.notLoaded")
   readonly property var incomingQueue: engine ? engine.incomingQueue : []
   readonly property var incoming: engine ? engine.incoming : null
+  readonly property string incomingMessage: root.incoming ? Model.incomingMessage(root.incoming.files) : ""
   readonly property string incomingText: engine ? engine.incomingText : ""
+  readonly property string incomingTextSender: engine ? engine.incomingTextSender : ""
   readonly property real progress: engine ? engine.progress : 0
+  // A receive has no session to name until its first progress event.
+  readonly property bool incomingCancellable: engine ? engine.activeIncomingSession !== "" : false
+  readonly property string progressDetail: engine ? engine.progressDetail : ""
+  readonly property string saveDirectory: engine ? engine.saveDirectory : ""
+  readonly property string downloadDir: engine ? engine.downloadDir : ""
+  readonly property string receivedFile: engine ? engine.receivedFile : ""
+  // The row that shows a received item in its folder. It takes the place of
+  // the file name the result already showed, so the result gains no button.
+  readonly property string receivedShowPath: engine ? engine.receivedShowPath : ""
+  readonly property bool receivedShowable: viewState === "success" && receivedShowPath !== ""
+  // Received text that is a single web link gets a row that opens it, in the
+  // same place and style as the folder row of a received file.
+  readonly property var receivedLink: viewState === "text" ? Model.receivedLink(incomingText) : null
+  readonly property bool resultRowShown: receivedShowable || receivedLink !== null
+  readonly property bool receivedIsImage: engine ? Model.previewableImage(engine.receivedFileType) : false
+  readonly property string receivedPreview: engine ? engine.receivedPreview : ""
   readonly property string transferName: engine ? engine.transferName : ""
   readonly property string transferPeer: engine ? engine.transferPeer : ""
   readonly property string pinError: engine ? engine.pinError : ""
@@ -80,11 +101,33 @@ Panel {
   readonly property string repositoryUrl: "https://github.com/t1nk333r/haseen-nearby-share" // fork URL kept over upstream's
   readonly property string updateCommand: "omarchy plugin update haseen.nearby-share" // fork plugin id kept over upstream's
 
-  // The update row sits after the devices and compact action row. If updating
+  // Rescan sits in the hero beside the receiver switch, as the network panel
+  // puts its own quick actions. The hero is the row above the list: the switch
+  // is -1, the fork's device-name cog to its left -2, and Rescan, leftmost, -3.
+  readonly property int deviceNameIndex: -2
+  readonly property int rescanIndex: -3
+  // The receiver's settings follow the devices under a section of their own,
+  // one row each: the save folder, the way back to Downloads when another
+  // folder was chosen, then the PIN.
+  readonly property bool receiverSettingsShown: receiverEnabled && backendReady
+  readonly property int saveToIndex: receiverSettingsShown ? devices.length : -1
+  // A chosen folder can be given up for the Downloads lookup. The row follows
+  // the folder row; while the receiver is not ready it follows the devices,
+  // because a folder that has become unavailable keeps the receiver from
+  // starting and hides the folder row with the rest of the settings.
+  readonly property int useDownloadsIndex: !receiverEnabled || downloadDir === "" || (helperUpdateOffered && !backendReady)
+    ? -1
+    : (backendReady ? devices.length + 1 : devices.length)
+  readonly property int incomingPinIndex: !receiverSettingsShown
+    ? -1
+    : (useDownloadsIndex >= 0 ? useDownloadsIndex + 1 : devices.length + 1)
+  // The update row sits after the devices and the settings. If updating
   // fails, its two recovery actions follow it in keyboard order.
   readonly property int helperUpdateIndex: !helperUpdateOffered
     ? -1
-    : (receiverEnabled && backendReady ? devices.length + 2 : devices.length)
+    : (incomingPinIndex >= 0
+      ? incomingPinIndex + 1
+      : (useDownloadsIndex >= 0 ? useDownloadsIndex + 1 : devices.length))
   readonly property int helperCopyCommandIndex: helperUpdateError === "" || helperUpdateIndex < 0
     ? -1 : helperUpdateIndex + 1
   readonly property int helperCopyLinkIndex: helperCopyCommandIndex < 0
@@ -97,28 +140,26 @@ Panel {
   property bool viewRegistered: false
   property string copyNote: ""
 
+  // None of these repeats the empty device list below, which already says
+  // "Finding devices…" while discovery runs; the hero line would echo it.
   readonly property var nearbyPhrases: [
-    "Looking nearby",
-    "Finding devices",
-    "Listening locally",
-    "Ready to receive",
-    "Watching the LAN",
-    "Checking the air"
+    "phrase.lookingNearby", "phrase.listeningLocally", "status.readyToReceive",
+    "phrase.watchingLan", "phrase.checkingAir"
   ]
   readonly property bool rotatingPhrases: opened && receiverEnabled && backendReady && viewState === "nearby" && errorText === ""
   readonly property string heroMetaText: {
     if (viewState === "nearby") {
-      if (!receiverEnabled) return "Turned off"
+      if (!receiverEnabled) return strings.t("status.turnedOff")
       // statusText, never errorText: this line is uppercased and letterspaced,
       // so a full sentence crops mid-word and the body below is already saying
       // the same thing in full.
       if (!backendReady) return statusText
-      return nearbyPhrases[nearbyPhraseIndex % nearbyPhrases.length]
+      return strings.t(nearbyPhrases[nearbyPhraseIndex % nearbyPhrases.length])
     }
-    if (viewState === "incoming_pin_settings") return incomingPinEnabled ? "Protection enabled" : "Protection disabled"
-    if (viewState === "incoming_pin_edit") return incomingPinEnabled ? "Change protection" : "Enable protection"
-    if (viewState === "incoming_pin_disable") return "Confirm disable"
-    if (viewState === "target") return "Ready to receive"
+    if (viewState === "incoming_pin_settings") return incomingPinEnabled ? strings.t("hero.protectionEnabled") : strings.t("hero.protectionDisabled")
+    if (viewState === "incoming_pin_edit") return incomingPinEnabled ? strings.t("hero.changeProtection") : strings.t("hero.enableProtection")
+    if (viewState === "incoming_pin_disable") return strings.t("hero.confirmDisable")
+    if (viewState === "target") return strings.t("status.readyToReceive")
     return statusText
   }
 
@@ -163,7 +204,10 @@ Panel {
   function declineIncoming() { if (engine) engine.declineIncoming() }
   function finishText() { if (engine) engine.finishText() }
   function finishTerminal() { if (engine) engine.finishTerminal() }
+  function showReceivedInFolder() { if (engine) engine.showReceivedInFolder() }
+  function openReceivedLink() { if (engine) engine.openReceivedLink() }
   function cancelOutgoing() { if (engine) engine.cancelOutgoing() }
+  function cancelIncoming() { if (engine) engine.cancelIncoming() }
   function cancelPin() { if (engine) engine.cancelPin() }
   function retryWithPin() { if (engine) engine.retryWithPin(String(pinInput.text || "")) }
   function openIncomingPinSettings() { if (engine) engine.openIncomingPinSettings() }
@@ -178,6 +222,7 @@ Panel {
   function copyUpdateCommand() { copyText(updateCommand) }
   function copyRepositoryLink() { copyText(repositoryUrl) }
   function failWith(message) { if (engine) engine.failWith(message) }
+  function failTextCopy(message) { if (engine) engine.failTextCopy(message) }
   function noteTextCopied() { if (engine) engine.noteTextCopied() }
   function beginOutgoing(pending) { if (engine) engine.beginOutgoing(pending) }
   function goBack() { return goBackLocalSend() }
@@ -186,8 +231,13 @@ Panel {
   // The chooser and the clipboard belong to the monitor the user acted on, so
   // they stay with the view and hand their result to the engine.
   function selectFiles() { if (!selectedDevice || picker.running) return; picker.launched=false; picker.running = true }
-  function sendClipboard() { if (!selectedDevice || clipboard.running) return; clipboard.launched=false; clipboard.running = true }
+  function selectFolder() { if (!selectedDevice || folderPicker.running) return; folderPicker.launched=false; folderPicker.running = true }
+  function chooseDownloadDir() { if (downloadDirPicker.running) return; downloadDirPicker.launched=false; downloadDirPicker.running = true }
+  function useDownloads() { if (engine) engine.useDownloads() }
+  function sendClipboard() { if (!selectedDevice || clipboard.running || clipboardImage.running) return; clipboardImage.launched=false; clipboardImage.running = true }
   function copyReceivedText() { clipboardWriter.launched=false; clipboardWriter.running=true }
+  function copyReceivedFile() { if (receivedFile === "" || fileCopier.running) return; copyNote=strings.t("clipboard.copying"); fileCopier.path=receivedFile; fileCopier.launched=false; fileCopier.running=true }
+  onReceivedFileChanged: copyNote=""
 
   // The kit's Button already paints its own mouse hover from containsMouse.
   // `hasCursor` is this panel's keyboard cursor, and the handlers only ever
@@ -208,6 +258,7 @@ Panel {
   }
 
   function moveCursor(dx, dy) {
+    if (strings.rightToLeft) dx = -dx
     cursorActive = true
     if (viewState === "device_name") {
       if (dy !== 0) selectedIndex = Math.max(0, Math.min(4, selectedIndex + dy))
@@ -220,20 +271,35 @@ Panel {
         ? helperCopyLinkIndex
         : (helperUpdateIndex>=0
           ? helperUpdateIndex
-          : (receiverEnabled&&backendReady ? devices.length+1 : Math.max(-1,devices.length-1)))
+          : (incomingPinIndex>=0
+            ? incomingPinIndex
+            : (useDownloadsIndex>=0 ? useDownloadsIndex : Math.max(-1,devices.length-1))))
       if (dx !== 0 && helperCopyCommandIndex >= 0 && selectedIndex >= helperCopyCommandIndex) {
         selectedIndex = Math.max(helperCopyCommandIndex, Math.min(helperCopyLinkIndex, selectedIndex + dx))
         return
       }
-      if (dx !== 0 && selectedIndex >= devices.length) {
-        selectedIndex = Math.max(devices.length, Math.min(lastNearbyIndex, selectedIndex + dx))
+      // Left and right walk the hero: Rescan, the device-name cog, then the
+      // switch. Rescan is skipped while it is hidden.
+      if (dx !== 0 && selectedIndex < 0) {
+        selectedIndex = Math.max(receiverSettingsShown ? rescanIndex : deviceNameIndex, Math.min(-1, selectedIndex + dx))
         return
       }
-      if (dy !== 0) {
-        selectedIndex = Math.max(-2, Math.min(lastNearbyIndex, selectedIndex + dy))
-      }
+      // The hero is one row, so leaving it down starts at the first entry.
+      if (dy !== 0) selectedIndex = Math.max(-1, Math.min(lastNearbyIndex, Math.max(-1, selectedIndex) + dy))
       return
     }
+    // A received result has the folder or link row on top of its buttons:
+    // Copy and Done side by side for one file or a text, Done alone otherwise.
+    // Up reaches the row, down the buttons, and left and right move along the
+    // buttons.
+    if (resultRowShown) {
+      var lastResultIndex = receivedFile !== "" || receivedLink !== null ? 2 : 1
+      if (dy < 0) selectedIndex = 0
+      else if (dy > 0) selectedIndex = Math.max(1, selectedIndex)
+      else selectedIndex = Math.max(1, Math.min(lastResultIndex, Math.max(0, selectedIndex) + dx))
+      return
+    }
+
     if (dx !== 0 && (viewState === "incoming" || viewState === "text" || viewState === "incoming_pin_disable")) {
       selectedIndex = Math.max(0, Math.min(1, selectedIndex + dx))
       return
@@ -242,7 +308,7 @@ Panel {
       selectedIndex = Math.max(0, Math.min(1, selectedIndex + dx))
       return
     }
-    var count = viewState === "target" ? 3 : ((viewState === "incoming" || viewState === "text" || viewState === "incoming_pin_disable") ? 2 : (viewState === "incoming_pin_settings" ? (incomingPinEnabled ? 3 : 2) : 1))
+    var count = viewState === "target" ? 4 : ((viewState === "incoming" || viewState === "text" || viewState === "incoming_pin_disable") ? 2 : (viewState === "incoming_pin_settings" ? (incomingPinEnabled ? 3 : 2) : 1))
     if (count > 0 && dy !== 0) selectedIndex = Math.max(0, Math.min(count - 1, selectedIndex + dy))
   }
   function activateCursor() {
@@ -254,24 +320,32 @@ Panel {
       else closeDeviceName()
       return
     }
-    if (selectedIndex === -2) { openDeviceName(); return }
+    if (selectedIndex === deviceNameIndex) { openDeviceName(); return }
     if (viewState === "nearby") {
-      // Checked before the action row: with the helper unusable that row is
-      // hidden, and the update button takes the index rescan would have had.
-      if (selectedIndex === -1) toggleReceiver()
+      // Rescan is drawn only while the receiver is ready, so a stale cursor
+      // left on it does nothing. The update row is checked before the
+      // settings: with the helper unusable they are hidden, and the update
+      // button takes the index the folder row would have had.
+      if (selectedIndex === rescanIndex) { if (receiverSettingsShown) forceFullDiscovery() }
+      else if (selectedIndex === -1) toggleReceiver()
       else if (helperUpdateIndex >= 0 && selectedIndex === helperUpdateIndex) retryHelper()
       else if (helperCopyCommandIndex >= 0 && selectedIndex === helperCopyCommandIndex) copyUpdateCommand()
       else if (helperCopyLinkIndex >= 0 && selectedIndex === helperCopyLinkIndex) copyRepositoryLink()
+      else if (useDownloadsIndex >= 0 && selectedIndex === useDownloadsIndex) useDownloads()
       else if (selectedIndex < devices.length) chooseDevice(selectedIndex)
-      else if (receiverEnabled && backendReady && selectedIndex === devices.length) forceFullDiscovery()
-      else if (receiverEnabled && backendReady && selectedIndex === devices.length+1) openIncomingPinSettings()
+      else if (saveToIndex >= 0 && selectedIndex === saveToIndex) chooseDownloadDir()
+      else if (incomingPinIndex >= 0 && selectedIndex === incomingPinIndex) openIncomingPinSettings()
     }
-    else if (viewState === "target") selectedIndex === 0 ? selectFiles() : (selectedIndex === 1 ? sendClipboard() : goBack())
+    else if (viewState === "target") selectedIndex === 0 ? selectFiles() : (selectedIndex === 1 ? selectFolder() : (selectedIndex === 2 ? sendClipboard() : goBack()))
     else if (viewState === "incoming") selectedIndex === 0 ? declineIncoming() : acceptIncoming()
+    else if (receivedLink !== null) { if(selectedIndex===0)openReceivedLink(); else if(selectedIndex===1)copyReceivedText(); else finishText() }
     else if (viewState === "text") { if(selectedIndex===0)copyReceivedText(); else finishText() }
     else if (viewState === "incoming_pin_settings") incomingPinEnabled ? (selectedIndex===0?beginIncomingPinEdit():(selectedIndex===1?requestDisableIncomingPin():goBack())) : (selectedIndex===0?beginIncomingPinEdit():goBack())
     else if (viewState === "incoming_pin_disable") selectedIndex===0 ? cancelIncomingPinSettings() : confirmDisableIncomingPin()
     else if (viewState === "sending") cancelOutgoing()
+    else if (viewState === "receiving") cancelIncoming()
+    else if (receivedShowable && selectedIndex === 0) showReceivedInFolder()
+    else if (receivedShowable && receivedFile !== "" && selectedIndex === 1) copyReceivedFile()
     else if (viewState === "success" || viewState === "error") finishTerminal()
   }
 
@@ -295,14 +369,14 @@ Panel {
     id: nearbyPhraseSwap
     PropertyAnimation {
       target: hero; property: "metaOpacity"
-      to: 0.0; duration: 180; easing.type: Easing.OutQuad
+      to: 0.0; duration: Style.duration(120); easing.type: Easing.OutCubic
     }
     ScriptAction {
       script: root.nearbyPhraseIndex = (root.nearbyPhraseIndex + 1) % root.nearbyPhrases.length
     }
     PropertyAnimation {
       target: hero; property: "metaOpacity"
-      to: 1.0; duration: 260; easing.type: Easing.InQuad
+      to: 1.0; duration: Style.duration(180); easing.type: Easing.OutCubic
     }
   }
 
@@ -320,18 +394,69 @@ Panel {
   Process {
     id: picker
     property bool launched: false
-    command: ["omarchy-file-select","--title","Send nearby","--multiple"]
+    command: ["omarchy-file-select","--title",strings.t("chooser.sendFiles"),"--multiple"]
     running: false
     stdout: StdioCollector { id: pickerOutput; waitForEnd: true }
     onStarted: picker.launched=true
-    onRunningChanged: if (!running && !picker.launched) root.failWith("The file chooser could not be started")
+    onRunningChanged: if (!running && !picker.launched) root.failWith(strings.t("chooser.notStarted"))
     onExited: function(code) {
       // The chooser separates a decision from a fault: 1 is nobody picking
       // anything, and anything above it is a chooser that never opened.
-      if (code > 1) { root.failWith("The file chooser did not open"); return }
+      if (code > 1) { root.failWith(strings.t("chooser.notOpened")); return }
       if (code !== 0 || !root.selectedDevice) return
       var paths=String(pickerOutput.text || "").split("\n").filter(function(v){return v.trim()!==""})
       if (paths.length) root.beginOutgoing({kind:"files",device:root.selectedDevice,paths:paths})
+    }
+  }
+  Process {
+    id: folderPicker
+    property bool launched: false
+    command: ["omarchy-file-select","--title",strings.t("chooser.sendFolder"),"--directory"]
+    running: false
+    stdout: StdioCollector { id: folderPickerOutput; waitForEnd: true }
+    onStarted: folderPicker.launched=true
+    onRunningChanged: if (!running && !folderPicker.launched) root.failWith(strings.t("chooser.notStarted"))
+    onExited: function(code) {
+      if (code > 1) { root.failWith(strings.t("chooser.notOpened")); return }
+      if (code !== 0 || !root.selectedDevice) return
+      var paths=String(folderPickerOutput.text || "").split("\n").filter(function(v){return v.trim()!==""})
+      if (paths.length) root.beginOutgoing({kind:"files",device:root.selectedDevice,paths:paths})
+    }
+  }
+  // A cancelled chooser changes nothing. A chosen folder goes to the engine,
+  // which persists it and restarts the helper to apply it.
+  Process {
+    id: downloadDirPicker
+    property bool launched: false
+    command: ["omarchy-file-select","--title",strings.t("chooser.saveTo"),"--directory"]
+    running: false
+    stdout: StdioCollector { id: downloadDirPickerOutput; waitForEnd: true }
+    onStarted: downloadDirPicker.launched=true
+    onRunningChanged: if (!running && !downloadDirPicker.launched && root.viewState === "nearby") root.failWith(strings.t("chooser.notStarted"))
+    onExited: function(code) {
+      if (root.viewState !== "nearby") return
+      if (code > 1) { root.failWith(strings.t("chooser.notOpened")); return }
+      var path=String(downloadDirPickerOutput.text || "").split("\n")[0]
+      if (code === 0 && path !== "" && root.engine) root.engine.setDownloadDir(path)
+    }
+  }
+  // A picture on the clipboard, such as a screenshot, is saved as a file and
+  // sent like one. The script exits 3 when the clipboard holds text or no
+  // picture, and the text is then read as before: text wins, so copying
+  // spreadsheet cells, which also offers a rendering of them, still sends text.
+  Process {
+    id: clipboardImage
+    property bool launched: false
+    command: [(root.engine ? root.engine.pluginDir : "") + "/bin/nearby-clipboard-image"]
+    running: false
+    stdout: StdioCollector { id: clipboardImageOutput; waitForEnd: true }
+    onStarted: clipboardImage.launched=true
+    onRunningChanged: if (!running && !clipboardImage.launched) root.failWith(strings.t("clipboard.imageFailed"))
+    onExited: function(code) {
+      var path=String(clipboardImageOutput.text || "").split("\n")[0]
+      if (code===3) { clipboard.launched=false; clipboard.running=true; return }
+      if (code===0 && path!=="" && root.selectedDevice) root.beginOutgoing({kind:"files",device:root.selectedDevice,paths:[path]})
+      else root.failWith(strings.t("clipboard.imageFailed"))
     }
   }
   Process {
@@ -341,19 +466,19 @@ Panel {
     running: false
     stdout: StdioCollector { id: clipboardOutput; waitForEnd: true }
     onStarted: clipboard.launched=true
-    onRunningChanged: if (!running && !clipboard.launched) root.failWith("wl-paste is required to read the clipboard")
+    onRunningChanged: if (!running && !clipboard.launched) root.failWith(strings.t("clipboard.pasteMissing"))
     onExited: function(code) {
       var text=String(clipboardOutput.text || "")
       if (code===0 && text.trim()!=="" && root.selectedDevice) root.beginOutgoing({kind:"text",device:root.selectedDevice,text:text})
-      else root.failWith("Clipboard is empty")
+      else root.failWith(strings.t("clipboard.empty"))
     }
   }
 
   BarIconButton {
     id: button; anchors.fill: parent; bar: root.bar; text: "\u{f02b9}"
     foreground: root.barIconColor
-    active: root.incoming !== null || root.viewState === "receiving" || root.viewState === "sending" || root.viewState === "pin"
-    tooltipText: !root.receiverEnabled ? "Nearby · Turned off" : (root.backendReady ? (root.viewState === "pin" ? "Nearby · PIN required" : (root.incoming ? "Incoming transfer" : "Nearby · Ready to receive")) : "Nearby · Receiver unavailable")
+    active: root.barIconActive
+    tooltipText: !root.receiverEnabled ? strings.t("bar.turnedOff") : (root.backendReady ? (root.viewState === "pin" ? strings.t("bar.pinRequired") : (root.incoming ? strings.t("status.incomingTransfer") : strings.t("bar.ready"))) : strings.t("bar.unavailable"))
     onPressed: function(code) { root.toggle() }
   }
 
@@ -365,55 +490,90 @@ Panel {
       id: keyCatcher; anchors.fill: parent
       blocked: (root.viewState==="pin" && pinInput.activeFocus)||(root.viewState==="incoming_pin_edit"&&incomingPinInput.activeFocus)||(root.viewState==="device_name"&&nameInput.activeFocus)
       onMoveRequested: function(dx,dy){root.moveCursor(dx,dy)}
-      onActivateRequested: root.activateCursor()
+      // Keys act only on a visible cursor, as in Omarchy's own panels: the
+      // panel takes the keyboard when it opens, and Enter or Space meant for
+      // another window must not turn Nearby off or accept a transfer.
+      onActivateRequested: if (root.cursorActive) root.activateCursor()
       onCloseRequested: root.goBack()
+      onTabRequested: function(direction) { root.switchPanel(direction) }
       Column {
         id: content; width: parent.width; spacing: Style.space(12)
         PanelHero {
           id: hero
-          title: root.viewState.indexOf("incoming_pin_")===0 ? "Incoming PIN" : ((root.viewState === "target" || root.viewState === "pin") && root.selectedDevice ? root.selectedDevice.alias : (root.viewState === "incoming" ? "Incoming" : "Nearby"))
+          title: root.viewState.indexOf("incoming_pin_")===0 ? strings.t("hero.incomingPin") : ((root.viewState === "target" || root.viewState === "pin") && root.selectedDevice ? root.selectedDevice.alias : (root.viewState === "incoming" ? strings.t("hero.incoming") : "Nearby"))
           meta: root.heroMetaText
           detail: ""
           foreground: root.foreground; fontFamily: root.fontFamily
-          iconComponent: Component { Text { text: root.viewState === "incoming" ? "\u{f0045}" : "\u{f02b9}"; color: root.incoming ? root.urgent : root.foreground; font.family:root.fontFamily; font.pixelSize:Style.font.display } }
-          trailingControl: root.viewState === "nearby" ? nearbyHeroControls : null
+          iconComponent: Component { Text { textFormat:Text.PlainText; text: root.viewState === "incoming" ? "\u{f0045}" : "\u{f02b9}"; color: root.incoming ? root.urgent : root.foreground; font.family:root.fontFamily; font.pixelSize:Style.font.display } }
+          trailingControl: root.viewState === "nearby" ? heroControls : null
         }
         Component {
-          id: nearbyHeroControls
+          id: heroControls
           Row {
             spacing: Style.space(8)
-            Button {
-              bordered: false; iconText: "\u{f0493}"; text: ""
+            PanelActionButton {
+              visible: root.receiverSettingsShown
+              anchors.verticalCenter: parent.verticalCenter
+              iconText: "󰑐"
+              tooltipText: strings.t("action.rescanTooltip")
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              fontSize: Style.font.subtitle * 1.5
+              hasCursor: root.cursorActive && root.selectedIndex === root.rescanIndex
+              onHovered: function(on) { root.noteHover(on, root.rescanIndex) }
+              onClicked: root.forceFullDiscovery()
+            }
+            // The fork's way to the name this machine advertises, drawn as the
+            // same quick action as Rescan beside it. Always shown: a name can be
+            // chosen while the receiver is off.
+            PanelActionButton {
+              anchors.verticalCenter: parent.verticalCenter
+              iconText: "\u{f0493}"
               tooltipText: "Device name"
-              foreground: root.dim; fontFamily: root.fontFamily
-              hasCursor: root.cursorActive && root.selectedIndex === -2
-              onHovered: function(v) { root.noteHover(v, -2) }
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              fontSize: Style.font.subtitle * 1.5
+              hasCursor: root.cursorActive && root.selectedIndex === root.deviceNameIndex
+              onHovered: function(on) { root.noteHover(on, root.deviceNameIndex) }
               onClicked: root.openDeviceName()
             }
-          ToggleSwitch {
-            checked: root.receiverEnabled
-            hasCursor: root.cursorActive && root.selectedIndex === -1
-            foreground: root.foreground
-            onHovered: function(on) { root.noteHover(on, -1) }
-            onToggled: root.toggleReceiver()
-            PanelToolTip { visible: parent.containsMouse; text: root.receiverEnabled ? "Turn Nearby off" : "Turn Nearby on"; fontFamily:root.fontFamily }
-          }
+            ToggleSwitch {
+              anchors.verticalCenter: parent.verticalCenter
+              checked: root.receiverEnabled
+              hasCursor: root.cursorActive && root.selectedIndex === -1
+              foreground: root.foreground
+              onHovered: function(on) { root.noteHover(on, -1) }
+              onToggled: root.toggleReceiver()
+              PanelToolTip { visible: parent.containsMouse; text: root.receiverEnabled ? strings.t("receiver.turnOff") : strings.t("receiver.turnOn"); fontFamily:root.fontFamily }
+            }
           }
         }
+        PanelSeparator { width: parent.width }
+
         Column {
           visible: root.viewState === "nearby"; width: parent.width; spacing: Style.space(6)
-          PanelSectionHeader { text: root.helperBlocksNearby ? "HELPER" : "DEVICES"; foreground:root.foreground; fontFamily:root.fontFamily }
+          PanelSectionHeader { text: root.helperBlocksNearby ? strings.t("section.helper") : strings.t("section.devices"); foreground:root.foreground; fontFamily:root.fontFamily }
           // Silent while the helper row owns the view: its text there was
           // errorText, which the row states once already.
-          Text { visible: root.devices.length===0 && !root.helperBlocksNearby; width:parent.width; textFormat:Text.PlainText; text: !root.receiverEnabled ? "Nearby is turned off" : (root.discoveryActive ? "Finding devices…" : (root.backendReady ? "No devices nearby" : root.errorText)); wrapMode:Text.Wrap; color:root.dim; font.family:root.fontFamily; font.pixelSize:Style.font.body; topPadding:Style.space(12); bottomPadding:Style.space(12) }
+          Text { visible: root.devices.length===0 && !root.helperBlocksNearby; width:parent.width; textFormat:Text.PlainText; text: !root.receiverEnabled ? strings.t("devices.off") : (root.discoveryActive ? strings.t("devices.finding") : (root.backendReady ? strings.t("devices.none") : root.errorText)); wrapMode:Text.Wrap; color:root.dim; font.family:root.fontFamily; font.pixelSize:Style.font.body; topPadding:Style.space(12); bottomPadding:Style.space(12) }
           Repeater {
             model: root.devices
             Button { required property var modelData; required property int index; width:parent.width; leftAlign:true; bordered:false; iconText:Model.iconFor(modelData.deviceType); text:modelData.alias; foreground:root.foreground; fontFamily:root.fontFamily; hasCursor:root.cursorActive&&root.selectedIndex===index; onHovered:function(v){root.noteHover(v,index)}; onClicked:root.chooseDevice(index) }
           }
-          Row {
-            id:nearbyActions; visible:root.receiverEnabled&&root.backendReady; width:parent.width; spacing:Style.space(8)
-            Button { width:(parent.width-parent.spacing)/2; bordered:false; iconText:"󰑐"; text:"Rescan"; tooltipText:"Search for new devices"; foreground:root.foreground; fontFamily:root.fontFamily; hasCursor:root.cursorActive&&root.selectedIndex===root.devices.length; onHovered:function(v){root.noteHover(v,root.devices.length)}; onClicked:root.forceFullDiscovery() }
-            Button { width:(parent.width-parent.spacing)/2; bordered:false; iconText:"󰌾"; text:"PIN · "+(root.incomingPinEnabled?"On":"Off"); tooltipText:"Incoming PIN settings"; foreground:root.foreground; fontFamily:root.fontFamily; hasCursor:root.cursorActive&&root.selectedIndex===root.devices.length+1; onHovered:function(v){root.noteHover(v,root.devices.length+1)}; onClicked:root.openIncomingPinSettings() }
+          // The devices are what the panel is for; what follows tunes the
+          // receiver, under its own section, one setting per row. As in the
+          // shell's network panel, the label is dimmed and the current value
+          // at the far end keeps the full foreground.
+          PanelSeparator { visible:root.receiverSettingsShown; width:parent.width }
+          PanelSectionHeader { visible:root.receiverSettingsShown; text:strings.t("section.receiveSettings"); foreground:root.foreground; fontFamily:root.fontFamily }
+          Button {
+            visible:root.receiverSettingsShown; width:parent.width; leftAlign:true; bordered:false; iconText:"󰉋"; text:strings.t("folder.saveToLabel"); tooltipText:strings.t("folder.saveToTooltip", [root.saveDirectory]); foreground:root.dim; fontFamily:root.fontFamily; hasCursor:root.cursorActive&&root.selectedIndex===root.saveToIndex; onHovered:function(v){root.noteHover(v,root.saveToIndex)}; onClicked:root.chooseDownloadDir()
+            Text { anchors.right:parent.right; anchors.rightMargin:Style.spacing.controlPaddingX; anchors.verticalCenter:parent.verticalCenter; width:Math.min(implicitWidth, parent.width/2); horizontalAlignment:Text.AlignRight; elide:Text.ElideMiddle; textFormat:Text.PlainText; text:Model.folderName(root.saveDirectory); color:root.foreground; font.family:root.fontFamily; font.pixelSize:Style.font.body }
+          }
+          Button { visible:root.useDownloadsIndex>=0; width:parent.width; leftAlign:true; bordered:false; iconText:"󰕌"; text:strings.t("folder.useDownloads"); tooltipText:strings.t("folder.useDownloadsTooltip", [root.downloadDir]); foreground:root.dim; fontFamily:root.fontFamily; hasCursor:root.cursorActive&&root.selectedIndex===root.useDownloadsIndex; onHovered:function(v){root.noteHover(v,root.useDownloadsIndex)}; onClicked:root.useDownloads() }
+          Button {
+            visible:root.receiverSettingsShown; width:parent.width; leftAlign:true; bordered:false; iconText:"󰌾"; text:strings.t("action.pinLabel"); tooltipText:strings.t("action.pinTooltip"); foreground:root.dim; fontFamily:root.fontFamily; hasCursor:root.cursorActive&&root.selectedIndex===root.incomingPinIndex; onHovered:function(v){root.noteHover(v,root.incomingPinIndex)}; onClicked:root.openIncomingPinSettings()
+            Text { anchors.right:parent.right; anchors.rightMargin:Style.spacing.controlPaddingX; anchors.verticalCenter:parent.verticalCenter; textFormat:Text.PlainText; text:root.incomingPinEnabled ? strings.t("action.pinStateOn") : strings.t("action.pinStateOff"); color:root.foreground; font.family:root.fontFamily; font.pixelSize:Style.font.body }
           }
 
           // The checkout pins immutable helper bytes. The launcher resolves
@@ -437,7 +597,7 @@ Panel {
             }
             Text {
               visible:!root.helperUpdating; width:parent.width; textFormat:Text.PlainText; wrapMode:Text.Wrap
-              text:"Nearby will fetch and verify the helper selected by this plugin."
+              text:strings.t("helper.explain")
               color:root.dim; font.family:root.fontFamily; font.pixelSize:Style.font.body
             }
             Button {
@@ -446,8 +606,8 @@ Panel {
               // After a failure the old label gives no sign the press landed,
               // and the error above it stays put; naming the retry is the only
               // thing that distinguishes "not pressed yet" from "pressed once".
-              text: root.helperUpdating ? "Preparing…" : (root.helperUpdateError!=="" ? "Try again" : "Retry helper")
-              tooltipText:"Prepare the verified helper selected by this plugin"
+              text: root.helperUpdating ? strings.t("helper.preparing") : (root.helperUpdateError!=="" ? strings.t("helper.tryAgain") : strings.t("helper.retry"))
+              tooltipText:strings.t("helper.retryTooltip")
               enabled:!root.helperUpdating
               foreground:root.foreground; fontFamily:root.fontFamily
               hasCursor:root.cursorActive&&root.selectedIndex===root.helperUpdateIndex
@@ -461,12 +621,12 @@ Panel {
               visible:root.helperUpdateError!==""; width:parent.width; spacing:Style.space(6)
               Text { width:parent.width; textFormat:Text.PlainText; text:root.helperUpdateError; wrapMode:Text.Wrap; color:root.urgent; font.family:root.fontFamily; font.pixelSize:Style.font.body }
               PanelSeparator { width:parent.width }
-              Text { width:parent.width; textFormat:Text.PlainText; text:"Or run this in a terminal:"; color:root.dim; font.family:root.fontFamily; font.pixelSize:Style.font.body }
+              Text { width:parent.width; textFormat:Text.PlainText; text:strings.t("helper.runInTerminal"); color:root.dim; font.family:root.fontFamily; font.pixelSize:Style.font.body }
               Text { width:parent.width; textFormat:Text.PlainText; text:root.updateCommand; elide:Text.ElideMiddle; color:root.foreground; font.family:root.fontFamily; font.pixelSize:Style.font.body }
               Row {
                 width:parent.width; spacing:Style.space(8)
-                Button { width:(parent.width-parent.spacing)/2; bordered:true; iconText:"󰆏"; text:"Copy command"; tooltipText:root.updateCommand; foreground:root.foreground; fontFamily:root.fontFamily; hasCursor:root.cursorActive&&root.selectedIndex===root.helperCopyCommandIndex; onHovered:function(v){root.noteHover(v,root.helperCopyCommandIndex)}; onClicked:root.copyUpdateCommand() }
-                Button { width:(parent.width-parent.spacing)/2; bordered:false; iconText:"󰌷"; text:"Copy link"; tooltipText:root.repositoryUrl; foreground:root.dim; fontFamily:root.fontFamily; hasCursor:root.cursorActive&&root.selectedIndex===root.helperCopyLinkIndex; onHovered:function(v){root.noteHover(v,root.helperCopyLinkIndex)}; onClicked:root.copyRepositoryLink() }
+                Button { width:(parent.width-parent.spacing)/2; bordered:true; iconText:"󰆏"; text:strings.t("helper.copyCommand"); tooltipText:root.updateCommand; foreground:root.foreground; fontFamily:root.fontFamily; hasCursor:root.cursorActive&&root.selectedIndex===root.helperCopyCommandIndex; onHovered:function(v){root.noteHover(v,root.helperCopyCommandIndex)}; onClicked:root.copyUpdateCommand() }
+                Button { width:(parent.width-parent.spacing)/2; bordered:false; iconText:"󰌷"; text:strings.t("helper.copyLink"); tooltipText:root.repositoryUrl; foreground:root.dim; fontFamily:root.fontFamily; hasCursor:root.cursorActive&&root.selectedIndex===root.helperCopyLinkIndex; onHovered:function(v){root.noteHover(v,root.helperCopyLinkIndex)}; onClicked:root.copyRepositoryLink() }
               }
               Text { visible:root.copyNote!==""; width:parent.width; textFormat:Text.PlainText; text:root.copyNote; color:root.dim; font.family:root.fontFamily; font.pixelSize:Style.font.body }
             }
@@ -475,92 +635,114 @@ Panel {
 
         Column {
           visible: root.viewState === "target"; width:parent.width; spacing:Style.space(6)
-          PanelSectionHeader { text:"SEND"; foreground:root.foreground; fontFamily:root.fontFamily }
-          Button { width:parent.width; leftAlign:true; iconText:"󰈔"; text:"Send files"; foreground:root.foreground; fontFamily:root.fontFamily; hasCursor:root.cursorActive&&root.selectedIndex===0; onHovered:function(v){root.noteHover(v,0)}; onClicked:root.selectFiles() }
-          Button { width:parent.width; leftAlign:true; iconText:"󰅇"; text:"Send clipboard"; foreground:root.foreground; fontFamily:root.fontFamily; hasCursor:root.cursorActive&&root.selectedIndex===1; onHovered:function(v){root.noteHover(v,1)}; onClicked:root.sendClipboard() }
-          Button { width:parent.width; leftAlign:true; bordered:false; iconText:"󰅁"; text:"Back"; foreground:root.dim; fontFamily:root.fontFamily; hasCursor:root.cursorActive&&root.selectedIndex===2; onHovered:function(v){root.noteHover(v,2)}; onClicked:root.goBack() }
+          PanelSectionHeader { text:strings.t("section.send"); foreground:root.foreground; fontFamily:root.fontFamily }
+          Button { width:parent.width; leftAlign:true; iconText:"󰈔"; text:strings.t("send.files"); foreground:root.foreground; fontFamily:root.fontFamily; hasCursor:root.cursorActive&&root.selectedIndex===0; onHovered:function(v){root.noteHover(v,0)}; onClicked:root.selectFiles() }
+          Button { width:parent.width; leftAlign:true; iconText:"󰉋"; text:strings.t("send.folder"); foreground:root.foreground; fontFamily:root.fontFamily; hasCursor:root.cursorActive&&root.selectedIndex===1; onHovered:function(v){root.noteHover(v,1)}; onClicked:root.selectFolder() }
+          Button { width:parent.width; leftAlign:true; iconText:"󰅇"; text:strings.t("send.clipboard"); foreground:root.foreground; fontFamily:root.fontFamily; hasCursor:root.cursorActive&&root.selectedIndex===2; onHovered:function(v){root.noteHover(v,2)}; onClicked:root.sendClipboard() }
+          Button { width:parent.width; leftAlign:true; bordered:false; iconText:strings.rightToLeft?"󰅂":"󰅁"; text:strings.t("action.back"); foreground:root.dim; fontFamily:root.fontFamily; hasCursor:root.cursorActive&&root.selectedIndex===3; onHovered:function(v){root.noteHover(v,3)}; onClicked:root.goBack() }
         }
 
         Column {
           visible: root.viewState === "pin"; width:parent.width; spacing:Style.space(8)
-          PanelSectionHeader { text:"RECEIVER PIN"; foreground:root.foreground; fontFamily:root.fontFamily }
-          Text { width:parent.width; text:"This receiver requires a PIN"; color:root.dim; font.family:root.fontFamily; font.pixelSize:Style.font.body }
+          PanelSectionHeader { text:strings.t("section.receiverPin"); foreground:root.foreground; fontFamily:root.fontFamily }
+          Text { textFormat:Text.PlainText; width:parent.width; text:strings.t("pin.receiverRequires"); color:root.dim; font.family:root.fontFamily; font.pixelSize:Style.font.body }
           TextField {
-            id: pinInput; width:parent.width; password:true; placeholderText:"PIN"; foreground:root.foreground; font.family:root.fontFamily; font.pixelSize:Style.font.body
+            id: pinInput; width:parent.width; password:true; placeholderText:strings.t("pin.placeholder"); foreground:root.foreground; font.family:root.fontFamily; font.pixelSize:Style.font.body
             onAccepted: root.retryWithPin()
             Keys.onPressed: function(event) { if(event.key===Qt.Key_Escape){root.cancelPin();event.accepted=true} }
           }
-          Text { visible:root.pinError!==""; width:parent.width; text:root.pinError; color:root.urgent; font.family:root.fontFamily; font.pixelSize:Style.font.body }
+          Text { textFormat:Text.PlainText; visible:root.pinError!==""; width:parent.width; text:root.pinError; color:root.urgent; font.family:root.fontFamily; font.pixelSize:Style.font.body }
           Row { width:parent.width; spacing:Style.space(8)
-            Button { width:(parent.width-parent.spacing)/2; text:"Cancel"; bordered:true; foreground:root.dim; onClicked:root.cancelPin() }
-            Button { width:(parent.width-parent.spacing)/2; text:"Retry"; bordered:true; foreground:root.foreground; onClicked:root.retryWithPin() }
+            Button { width:(parent.width-parent.spacing)/2; text:strings.t("action.cancel"); bordered:true; foreground:root.dim; onClicked:root.cancelPin() }
+            Button { width:(parent.width-parent.spacing)/2; text:strings.t("action.retry"); bordered:true; foreground:root.foreground; onClicked:root.retryWithPin() }
           }
         }
 
         Column {
           visible: root.viewState === "incoming_pin_settings"; width:parent.width; spacing:Style.space(8)
-          Button { visible:!root.incomingPinEnabled; width:parent.width; text:"Enable PIN"; bordered:true; foreground:root.foreground; hasCursor:root.cursorActive&&root.selectedIndex===0; onHovered:function(v){root.noteHover(v,0)}; onClicked:root.beginIncomingPinEdit() }
+          Button { visible:!root.incomingPinEnabled; width:parent.width; text:strings.t("pin.enable"); bordered:true; foreground:root.foreground; hasCursor:root.cursorActive&&root.selectedIndex===0; onHovered:function(v){root.noteHover(v,0)}; onClicked:root.beginIncomingPinEdit() }
           Row { visible:root.incomingPinEnabled; width:parent.width; spacing:Style.space(8)
-            Button { width:(parent.width-parent.spacing)/2; text:"Change PIN"; bordered:true; foreground:root.foreground; hasCursor:root.cursorActive&&root.selectedIndex===0; onHovered:function(v){root.noteHover(v,0)}; onClicked:root.beginIncomingPinEdit() }
-            Button { width:(parent.width-parent.spacing)/2; text:"Disable PIN"; bordered:true; foreground:root.urgent; hasCursor:root.cursorActive&&root.selectedIndex===1; onHovered:function(v){root.noteHover(v,1)}; onClicked:root.requestDisableIncomingPin() }
+            Button { width:(parent.width-parent.spacing)/2; text:strings.t("pin.change"); bordered:true; foreground:root.foreground; hasCursor:root.cursorActive&&root.selectedIndex===0; onHovered:function(v){root.noteHover(v,0)}; onClicked:root.beginIncomingPinEdit() }
+            Button { width:(parent.width-parent.spacing)/2; text:strings.t("pin.disable"); bordered:true; foreground:root.urgent; hasCursor:root.cursorActive&&root.selectedIndex===1; onHovered:function(v){root.noteHover(v,1)}; onClicked:root.requestDisableIncomingPin() }
           }
-          Button { width:parent.width; leftAlign:true; bordered:false; iconText:"󰅁"; text:"Back"; foreground:root.dim; fontFamily:root.fontFamily; hasCursor:root.cursorActive&&root.selectedIndex===(root.incomingPinEnabled?2:1); onHovered:function(v){root.noteHover(v,root.incomingPinEnabled?2:1)}; onClicked:root.goBack() }
-          Text { visible:root.incomingPinError!==""; width:parent.width; text:root.incomingPinError; color:root.urgent; font.family:root.fontFamily; font.pixelSize:Style.font.body; wrapMode:Text.Wrap }
+          Button { width:parent.width; leftAlign:true; bordered:false; iconText:strings.rightToLeft?"󰅂":"󰅁"; text:strings.t("action.back"); foreground:root.dim; fontFamily:root.fontFamily; hasCursor:root.cursorActive&&root.selectedIndex===(root.incomingPinEnabled?2:1); onHovered:function(v){root.noteHover(v,root.incomingPinEnabled?2:1)}; onClicked:root.goBack() }
+          Text { textFormat:Text.PlainText; visible:root.incomingPinError!==""; width:parent.width; text:root.incomingPinError; color:root.urgent; font.family:root.fontFamily; font.pixelSize:Style.font.body; wrapMode:Text.Wrap }
         }
 
         Column {
           visible: root.viewState === "incoming_pin_edit"; width:parent.width; spacing:Style.space(8)
-          PanelSectionHeader { text:root.incomingPinEnabled?"CHANGE PIN":"ENABLE PIN"; foreground:root.foreground; fontFamily:root.fontFamily }
-          Text { width:parent.width; text:"Use 1–64 letters, numbers, dot, underscore, tilde or hyphen"; color:root.dim; font.family:root.fontFamily; font.pixelSize:Style.font.body; wrapMode:Text.Wrap }
+          PanelSectionHeader { text:root.incomingPinEnabled?strings.t("section.changePin"):strings.t("section.enablePin"); foreground:root.foreground; fontFamily:root.fontFamily }
+          Text { textFormat:Text.PlainText; width:parent.width; text:strings.t("pin.rules"); color:root.dim; font.family:root.fontFamily; font.pixelSize:Style.font.body; wrapMode:Text.Wrap }
           TextField {
-            id:incomingPinInput; width:parent.width; password:true; placeholderText:"New PIN"; maximumLength:64; enabled:!root.incomingPinUpdating; foreground:root.foreground; font.family:root.fontFamily; font.pixelSize:Style.font.body
+            id:incomingPinInput; width:parent.width; password:true; placeholderText:strings.t("pin.newPlaceholder"); maximumLength:64; enabled:!root.incomingPinUpdating; foreground:root.foreground; font.family:root.fontFamily; font.pixelSize:Style.font.body
             validator:RegularExpressionValidator { regularExpression:/[A-Za-z0-9._~-]{0,64}/ }
             onAccepted:root.submitIncomingPin()
             Keys.onPressed:function(event){if(event.key===Qt.Key_Escape){root.cancelIncomingPinSettings();event.accepted=true}}
           }
-          Text { visible:root.incomingPinError!==""; width:parent.width; text:root.incomingPinError; color:root.urgent; font.family:root.fontFamily; font.pixelSize:Style.font.body; wrapMode:Text.Wrap }
+          Text { textFormat:Text.PlainText; visible:root.incomingPinError!==""; width:parent.width; text:root.incomingPinError; color:root.urgent; font.family:root.fontFamily; font.pixelSize:Style.font.body; wrapMode:Text.Wrap }
           Row { width:parent.width; spacing:Style.space(8)
-            Button { width:(parent.width-parent.spacing)/2; text:"Cancel"; bordered:true; enabled:!root.incomingPinUpdating; foreground:root.dim; onClicked:root.cancelIncomingPinSettings() }
-            Button { width:(parent.width-parent.spacing)/2; text:root.incomingPinUpdating?"Saving…":"Save"; bordered:true; enabled:!root.incomingPinUpdating; foreground:root.foreground; onClicked:root.submitIncomingPin() }
+            Button { width:(parent.width-parent.spacing)/2; text:strings.t("action.cancel"); bordered:true; enabled:!root.incomingPinUpdating; foreground:root.dim; onClicked:root.cancelIncomingPinSettings() }
+            Button { width:(parent.width-parent.spacing)/2; text:root.incomingPinUpdating?strings.t("action.saving"):strings.t("action.save"); bordered:true; enabled:!root.incomingPinUpdating; foreground:root.foreground; onClicked:root.submitIncomingPin() }
           }
         }
 
         Column {
           visible: root.viewState === "incoming_pin_disable"; width:parent.width; spacing:Style.space(8)
-          PanelSectionHeader { text:"DISABLE PIN"; foreground:root.foreground; fontFamily:root.fontFamily }
-          Text { width:parent.width; text:"New incoming requests will no longer require a PIN."; color:root.dim; font.family:root.fontFamily; font.pixelSize:Style.font.body; wrapMode:Text.Wrap }
-          Text { visible:root.incomingPinError!==""; width:parent.width; text:root.incomingPinError; color:root.urgent; font.family:root.fontFamily; font.pixelSize:Style.font.body; wrapMode:Text.Wrap }
+          PanelSectionHeader { text:strings.t("section.disablePin"); foreground:root.foreground; fontFamily:root.fontFamily }
+          Text { textFormat:Text.PlainText; width:parent.width; text:strings.t("pin.disableDetail"); color:root.dim; font.family:root.fontFamily; font.pixelSize:Style.font.body; wrapMode:Text.Wrap }
+          Text { textFormat:Text.PlainText; visible:root.incomingPinError!==""; width:parent.width; text:root.incomingPinError; color:root.urgent; font.family:root.fontFamily; font.pixelSize:Style.font.body; wrapMode:Text.Wrap }
           Row { width:parent.width; spacing:Style.space(8)
-            Button { width:(parent.width-parent.spacing)/2; text:"Cancel"; bordered:true; enabled:!root.incomingPinUpdating; foreground:root.dim; hasCursor:root.cursorActive&&root.selectedIndex===0; onHovered:function(v){root.noteHover(v,0)}; onClicked:root.cancelIncomingPinSettings() }
-            Button { width:(parent.width-parent.spacing)/2; text:root.incomingPinUpdating?"Disabling…":"Disable"; bordered:true; enabled:!root.incomingPinUpdating; foreground:root.urgent; hasCursor:root.cursorActive&&root.selectedIndex===1; onHovered:function(v){root.noteHover(v,1)}; onClicked:root.confirmDisableIncomingPin() }
+            Button { width:(parent.width-parent.spacing)/2; text:strings.t("action.cancel"); bordered:true; enabled:!root.incomingPinUpdating; foreground:root.dim; hasCursor:root.cursorActive&&root.selectedIndex===0; onHovered:function(v){root.noteHover(v,0)}; onClicked:root.cancelIncomingPinSettings() }
+            Button { width:(parent.width-parent.spacing)/2; text:root.incomingPinUpdating?strings.t("action.disabling"):strings.t("action.disable"); bordered:true; enabled:!root.incomingPinUpdating; foreground:root.urgent; hasCursor:root.cursorActive&&root.selectedIndex===1; onHovered:function(v){root.noteHover(v,1)}; onClicked:root.confirmDisableIncomingPin() }
           }
         }
 
         Column {
           visible: root.viewState === "incoming" && root.incoming; width:parent.width; spacing:Style.space(8)
-          Text { width:parent.width; textFormat:Text.PlainText; text:root.incoming ? root.incoming.sender+" wants to send" : ""; color:root.foreground; font.family:root.fontFamily; font.pixelSize:Style.font.title; font.bold:true }
-          Text { width:parent.width; textFormat:Text.PlainText; text:root.incoming ? Model.incomingSummary(root.incoming.files)+" · "+Model.formatBytes(root.incoming.total) : ""; color:root.dim; font.family:root.fontFamily; font.pixelSize:Style.font.body; elide:Text.ElideRight }
-          Text { visible:root.incomingQueue.length>1; width:parent.width; text:(root.incomingQueue.length-1)+(root.incomingQueue.length===2 ? " more request" : " more requests"); color:root.dim; font.family:root.fontFamily; font.pixelSize:Style.font.body }
+          Text { width:parent.width; textFormat:Text.PlainText; text:root.incoming ? strings.t("incoming.wantsToSend", [root.incoming.sender]) : ""; color:root.foreground; font.family:root.fontFamily; font.pixelSize:Style.font.title; font.bold:true }
+          Text { visible:root.incomingMessage===""; width:parent.width; textFormat:Text.PlainText; text:root.incoming ? Model.incomingSummary(root.incoming.files, strings)+" · "+Model.formatBytes(root.incoming.total, strings) : ""; color:root.dim; font.family:root.fontFamily; font.pixelSize:Style.font.body; elide:Text.ElideRight }
+          // A message is shown before it is accepted, so the choice is informed.
+          Text { visible:root.incomingMessage!==""; width:parent.width; textFormat:Text.PlainText; text:root.incomingMessage; wrapMode:Text.Wrap; maximumLineCount:4; elide:Text.ElideRight; color:root.foreground; font.family:root.fontFamily; font.pixelSize:Style.font.body }
+          Text { textFormat:Text.PlainText; visible:root.incomingQueue.length>1; width:parent.width; text:strings.tn("incoming.moreRequests", root.incomingQueue.length-1, [strings.number(root.incomingQueue.length-1)]); color:root.dim; font.family:root.fontFamily; font.pixelSize:Style.font.body }
           Row { width:parent.width; spacing:Style.space(8)
-            Button { width:(parent.width-parent.spacing)/2; text:"Decline"; foreground:root.urgent; bordered:true; hasCursor:root.cursorActive&&root.selectedIndex===0; onHovered:function(v){root.noteHover(v,0)}; onClicked:root.declineIncoming() }
-            Button { width:(parent.width-parent.spacing)/2; text:"Accept"; foreground:root.foreground; bordered:true; hasCursor:root.cursorActive&&root.selectedIndex===1; onHovered:function(v){root.noteHover(v,1)}; onClicked:root.acceptIncoming() }
+            Button { width:(parent.width-parent.spacing)/2; text:strings.t("action.decline"); foreground:root.urgent; bordered:true; hasCursor:root.cursorActive&&root.selectedIndex===0; onHovered:function(v){root.noteHover(v,0)}; onClicked:root.declineIncoming() }
+            Button { width:(parent.width-parent.spacing)/2; text:strings.t("action.accept"); foreground:root.foreground; bordered:true; hasCursor:root.cursorActive&&root.selectedIndex===1; onHovered:function(v){root.noteHover(v,1)}; onClicked:root.acceptIncoming() }
           }
         }
 
         Column {
           visible: root.viewState==="sending"||root.viewState==="receiving"; width:parent.width; spacing:Style.space(8)
-          PanelSectionHeader { text:root.viewState==="sending" ? "SENDING" : "RECEIVING"; foreground:root.foreground; fontFamily:root.fontFamily }
+          PanelSectionHeader { text:root.viewState==="sending" ? strings.t("section.sending") : strings.t("section.receiving"); foreground:root.foreground; fontFamily:root.fontFamily }
           Text { width:parent.width; textFormat:Text.PlainText; text:root.transferName; color:root.foreground; font.family:root.fontFamily; font.pixelSize:Style.font.title; font.bold:true; elide:Text.ElideMiddle }
-          Rectangle { width:parent.width; height:Style.space(4); radius:height/2; color:Qt.darker(root.foreground,2.2); Rectangle { width:parent.width*Math.max(0,Math.min(1,root.progress)); height:parent.height; radius:height/2; color:root.foreground; Behavior on width { NumberAnimation { duration:120 } } } }
-          Text { text:Math.round(root.progress*100)+"% · "+(root.viewState==="sending"?"to ":"from ")+root.transferPeer; color:root.dim; font.family:root.fontFamily; font.pixelSize:Style.font.body }
-          Button { visible:root.viewState==="sending"; text:"Cancel"; bordered:true; foreground:root.urgent; hasCursor:root.cursorActive; onClicked:root.cancelOutgoing() }
+          Rectangle { width:parent.width; height:Style.space(4); radius:height/2; color:Qt.darker(root.foreground,2.2); Rectangle { width:parent.width*Math.max(0,Math.min(1,root.progress)); height:parent.height; radius:height/2; color:root.foreground; Behavior on width { NumberAnimation { duration:Style.duration(120) } } } }
+          Text { textFormat:Text.PlainText; text:strings.t(root.viewState==="sending"?"transfer.progressTo":"transfer.progressFrom", [strings.number(Math.round(root.progress*100)), root.transferPeer]); color:root.dim; font.family:root.fontFamily; font.pixelSize:Style.font.body }
+          Text { visible:root.progressDetail!==""; textFormat:Text.PlainText; text:root.progressDetail; color:root.dim; font.family:root.fontFamily; font.pixelSize:Style.font.body }
+          Button { visible:root.viewState==="sending"; text:strings.t("action.cancel"); bordered:true; foreground:root.urgent; hasCursor:root.cursorActive; onClicked:root.cancelOutgoing() }
+          Button { visible:root.viewState==="receiving"&&root.incomingCancellable; text:strings.t("action.cancel"); bordered:true; foreground:root.urgent; hasCursor:root.cursorActive; onClicked:root.cancelIncoming() }
         }
 
         Column {
           visible: root.viewState==="success"||root.viewState==="error"; width:parent.width; spacing:Style.space(8)
           Text { width:parent.width; textFormat:Text.PlainText; text:root.viewState==="success" ? root.statusText : root.errorText; wrapMode:Text.Wrap; color:root.viewState==="error"?root.urgent:root.foreground; font.family:root.fontFamily; font.pixelSize:Style.font.title; font.bold:true }
-          Text { visible:root.viewState==="success"; width:parent.width; textFormat:Text.PlainText; text:root.transferPeer!=="" ? (root.statusText==="Sent"?"to ":"from ")+root.transferPeer : ""; wrapMode:Text.Wrap; color:root.dim; font.family:root.fontFamily; font.pixelSize:Style.font.body }
-          Button { text:"Done"; bordered:true; foreground:root.foreground; hasCursor:root.cursorActive; onClicked:root.finishTerminal() }
+          Text { visible:root.viewState==="success"; width:parent.width; textFormat:Text.PlainText; text:root.transferPeer!=="" ? strings.t(root.engine && root.engine.transferWasOutgoing ? "transfer.to" : "transfer.from", [root.transferPeer]) : ""; wrapMode:Text.Wrap; color:root.dim; font.family:root.fontFamily; font.pixelSize:Style.font.body }
+          // One received file can be looked at and copied without leaving the
+          // panel. The preview is decoded off the UI thread, at the size it is
+          // drawn, and only for the picture types the engine identified. A
+          // phone format the shell cannot decode arrives converted to a PNG.
+          Image {
+            visible:root.receivedPreview!=="" && status===Image.Ready
+            width:parent.width; height:Math.min(Style.space(200), width*implicitHeight/Math.max(1,implicitWidth))
+            source:root.receivedPreview!=="" ? Model.fileUrl(root.receivedPreview) : ""
+            sourceSize.width:2*width; sourceSize.height:2*Style.space(200)
+            fillMode:Image.PreserveAspectFit; asynchronous:true; cache:false; autoTransform:true
+          }
+          Button { visible:root.receivedShowable; width:parent.width; leftAlign:true; bordered:false; iconText:"󰉋"; text:Model.plainName(root.receivedShowPath.slice(root.receivedShowPath.lastIndexOf("/")+1)); tooltipText:strings.t("folder.showInFolder"); foreground:root.dim; fontFamily:root.fontFamily; hasCursor:root.cursorActive&&root.selectedIndex===0; onHovered:function(v){root.noteHover(v,0)}; onClicked:root.showReceivedInFolder() }
+          Row { visible:root.receivedFile!==""; width:parent.width; spacing:Style.space(8)
+            Button { width:(parent.width-parent.spacing)/2; text:strings.t("action.copy"); iconText:"󰆏"; tooltipText:root.receivedIsImage?strings.t("clipboard.copyPicture"):strings.t("clipboard.copyFile"); bordered:true; foreground:root.foreground; hasCursor:root.cursorActive&&root.selectedIndex===1; onHovered:function(v){root.noteHover(v,1)}; onClicked:root.copyReceivedFile() }
+            Button { width:(parent.width-parent.spacing)/2; text:strings.t("action.done"); iconText:"󰄬"; bordered:true; foreground:root.foreground; hasCursor:root.cursorActive&&root.selectedIndex===2; onHovered:function(v){root.noteHover(v,2)}; onClicked:root.finishTerminal() }
+          }
+          Text { visible:root.receivedFile!==""&&root.copyNote!==""; width:parent.width; textFormat:Text.PlainText; text:root.copyNote; color:root.dim; font.family:root.fontFamily; font.pixelSize:Style.font.body }
+          Button { visible:root.receivedFile===""; text:strings.t("action.done"); iconText:"󰄬"; bordered:true; foreground:root.foreground; hasCursor:root.cursorActive&&(!root.receivedShowable||root.selectedIndex===1); onHovered:function(v){if(root.receivedShowable)root.noteHover(v,1)}; onClicked:root.finishTerminal() }
         }
 
         Column {
@@ -617,11 +799,14 @@ Panel {
 
         Column {
           visible: root.viewState==="text"; width:parent.width; spacing:Style.space(8)
-          PanelSectionHeader { text:"RECEIVED TEXT"; foreground:root.foreground; fontFamily:root.fontFamily }
+          PanelSectionHeader { text:strings.t("section.receivedText"); foreground:root.foreground; fontFamily:root.fontFamily }
+          // Texts can follow one another, so each says who sent it.
+          Text { visible:root.incomingTextSender!==""; width:parent.width; textFormat:Text.PlainText; text:strings.t("transfer.from", [root.incomingTextSender]); elide:Text.ElideRight; color:root.dim; font.family:root.fontFamily; font.pixelSize:Style.font.body }
           Text { width:parent.width; textFormat:Text.PlainText; text:root.incomingText; wrapMode:Text.Wrap; maximumLineCount:6; elide:Text.ElideRight; color:root.foreground; font.family:root.fontFamily; font.pixelSize:Style.font.body }
+          Button { visible:root.receivedLink!==null; width:parent.width; leftAlign:true; bordered:false; iconText:"󰖟"; text:root.receivedLink ? strings.t("action.openLink", [root.receivedLink.host]) : ""; tooltipText:root.receivedLink ? root.receivedLink.url : ""; foreground:root.dim; fontFamily:root.fontFamily; hasCursor:root.cursorActive&&root.selectedIndex===0; onHovered:function(v){root.noteHover(v,0)}; onClicked:root.openReceivedLink() }
           Row { width:parent.width; spacing:Style.space(8)
-            Button { width:(parent.width-parent.spacing)/2; text:"Copy"; iconText:"󰆏"; bordered:true; foreground:root.foreground; hasCursor:root.cursorActive&&root.selectedIndex===0; onHovered:function(v){root.noteHover(v,0)}; onClicked:{root.copyReceivedText()} }
-            Button { width:(parent.width-parent.spacing)/2; text:"Done"; bordered:true; foreground:root.foreground; hasCursor:root.cursorActive&&root.selectedIndex===1; onHovered:function(v){root.noteHover(v,1)}; onClicked:root.finishText() }
+            Button { width:(parent.width-parent.spacing)/2; text:strings.t("action.copy"); iconText:"󰆏"; bordered:true; foreground:root.foreground; hasCursor:root.cursorActive&&root.selectedIndex===(root.receivedLink!==null?1:0); onHovered:function(v){root.noteHover(v,root.receivedLink!==null?1:0)}; onClicked:{root.copyReceivedText()} }
+            Button { width:(parent.width-parent.spacing)/2; text:strings.t("action.done"); iconText:"󰄬"; bordered:true; foreground:root.foreground; hasCursor:root.cursorActive&&root.selectedIndex===(root.receivedLink!==null?2:1); onHovered:function(v){root.noteHover(v,root.receivedLink!==null?2:1)}; onClicked:root.finishText() }
           }
         }
 
@@ -639,8 +824,21 @@ Panel {
     command: ["wl-copy", textCopier.payload]
     running: false
     onStarted: textCopier.launched=true
-    onRunningChanged: if (!running && !textCopier.launched) root.copyNote="wl-copy is required to copy"
-    onExited: function(code) { root.copyNote = code===0 ? "Copied to clipboard" : "wl-copy is required to copy" }
+    onRunningChanged: if (!running && !textCopier.launched) root.copyNote=strings.t("clipboard.copyMissing")
+    onExited: function(code) { root.copyNote = code===0 ? strings.t("clipboard.copied") : strings.t("clipboard.copyMissing") }
+  }
+
+  // A received file is copied by a script: a picture has to be converted and
+  // redirected into wl-copy, which a Process cannot do by itself.
+  Process {
+    id: fileCopier
+    property bool launched: false
+    property string path: ""
+    command: [(root.engine ? root.engine.pluginDir : "") + "/bin/nearby-copy-file", fileCopier.path]
+    running: false
+    onStarted: fileCopier.launched=true
+    onRunningChanged: if (!running && !fileCopier.launched && root.viewState === "success" && root.receivedFile !== "" && fileCopier.path === root.receivedFile) root.copyNote=strings.t("clipboard.copyNotStarted")
+    onExited: function(code) { if (root.viewState !== "success" || root.receivedFile === "" || fileCopier.path !== root.receivedFile) return; root.copyNote = code===0 ? strings.t("clipboard.copied") : strings.t("clipboard.copyFailed") }
   }
 
   Process {
@@ -650,8 +848,8 @@ Panel {
     running: false
     stdinEnabled: true
     onStarted: { clipboardWriter.launched=true; write(root.incomingText); stdinEnabled=false }
-    onRunningChanged: if (!running && !clipboardWriter.launched && root.viewState==="text") root.failWith("wl-copy is required to copy received text")
-    onExited: function(code) { stdinEnabled=true; if(root.viewState!=="text")return; if(code===0){root.noteTextCopied()} else root.failWith("wl-copy is required to copy received text") }
+    onRunningChanged: if (!running && !clipboardWriter.launched && root.viewState==="text") root.failTextCopy(strings.t("clipboard.copyTextMissing"))
+    onExited: function(code) { stdinEnabled=true; if(root.viewState!=="text")return; if(code===0){root.noteTextCopied()} else root.failTextCopy(strings.t("clipboard.copyTextMissing")) }
   }
 
 }

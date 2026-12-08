@@ -2,6 +2,7 @@ const assert = require("node:assert/strict")
 const fs = require("node:fs")
 const vm = require("node:vm")
 const Model = require("../Model.js")
+const strings = require("./strings-stub.js")
 
 const source = fs.readFileSync(require.resolve("../Service.qml"), "utf8")
 const manifest = JSON.parse(fs.readFileSync(require.resolve("../manifest.json"), "utf8"))
@@ -36,7 +37,7 @@ for (const method of ["summon", "hide", "toggle"]) {
 // command. That is the failure reinstalling actually fixes.
 assert.match(source, /onRunningChanged:\s*\{[\s\S]*?if \(backend\.launched\) return/,
   "a helper that never launched must be reported from onRunningChanged")
-assert.match(source, /try Retry helper, or build it with \.\/build\.sh\./,
+assert.match(source, /id: backend[\s\S]*?strings\.t\("helper.unavailableDetail", \[strings\.t\("helper.retry"\), "\.\/build\.sh"\]\)/,
   "the recovery hint belongs to the unavailable-helper case")
 assert.match(source, /onStarted:\s*\{[\s\S]*?backendStartupFailureCode=""[\s\S]*?backendStartupFailurePort=0/,
   "each helper attempt must discard a stale startup cause before it runs")
@@ -63,7 +64,7 @@ assert.match(source, /Model\.helperSatisfies\(requiredHelperVersion, helperVersi
 // used to open a string state that never closed, and the extractor then ran off
 // the end of the file reporting the function as unterminated.
 function extractFunction(name) {
-  const marker = `function ${name}`
+  const marker = `function ${name}(`
   const start = source.indexOf(marker)
   assert.notEqual(start, -1, `Service.qml must define ${name}`)
   const brace = source.indexOf("{", start)
@@ -137,6 +138,7 @@ function extractBinding(name) {
 function helperDerived(state) {
   const scope = {
     Model,
+    strings,
     helperVersion: state.helperVersion,
     pluginVersion: state.pluginVersion,
     minHelperVersion: state.minHelperVersion,
@@ -151,18 +153,18 @@ function helperDerived(state) {
 }
 
 const functionNames = [
-  "viewOpened", "viewClosed", "notificationNeeded",
-  "send", "utf8ByteLength", "bindBackendRunning", "persistSettings", "persistReceiverEnabled",
-  "toggleReceiver", "finishReceiverShutdown",
+  "summonView", "viewOpened", "viewClosed", "notificationNeeded",
+  "send", "utf8ByteLength", "bindBackendRunning", "canPersistSettings", "reportSettingsNotSaved", "persistSettings", "persistReceiverEnabled",
+  "downloadDirChangeBusy", "setDownloadDir", "useDownloads", "restartBackend", "toggleReceiver", "finishReceiverShutdown",
   "persistDeviceName", "chooseNameMode", "submitCustomName", "restartForName",
   "closeDeviceName", "requestCustomNameFocus", "finishNameShutdown",
   "startDiscovery", "forceFullDiscovery", "stopDiscovery", "chooseDevice", "clearTarget",
   "openIncomingPinSettings", "beginIncomingPinEdit", "requestDisableIncomingPin",
   "cancelIncomingPinSettings", "submitIncomingPin", "confirmDisableIncomingPin",
-  "failWith", "cancelOutgoing", "noteTextCopied",
+  "failWith", "cancelOutgoing", "failTextCopy", "noteTextCopied",
   "clearPendingOutgoing", "dispatchPendingOutgoing", "beginOutgoing", "retryWithPin",
-  "showPinPrompt", "cancelPin", "acceptIncoming", "declineIncoming",
-  "finishIncoming", "finishOutgoing", "finishText", "finishTerminal",
+  "showPinPrompt", "cancelPin", "acceptIncoming", "declineIncoming", "cancelIncoming", "showIncomingRequest", "showReceivedResult", "notifyFinished", "showReceivedInFolder", "noteProgress", "resetProgressRate",
+  "finishIncoming", "finishOutgoing", "noteDiscoveryStatus", "openReceivedLink", "offerReceivedFile", "probeReceivedFile", "fileTypeProbed", "previewReceivedFile", "previewMade", "promoteQueuedText", "showQueuedText", "finishText", "finishTerminal",
   "handleBackendExit", "handleEvent",
   "reportFailure", "startHelperUpdate", "handleUpdaterEvent", "finishHelperUpdate",
 ]
@@ -174,6 +176,7 @@ function engine(initial = {}) {
   const signals = {pinCleared: 0, pinFocusRequested: 0, incomingPinCleared: 0, incomingPinFocusRequested: 0, focusRestoreRequested: 0}
   const context = {
     Model,
+    strings,
     Date: {now: () => 1000},
     Quickshell: {execDetached: command => notified.push(command)},
     Qt: {binding: callback => ({callback})},
@@ -205,6 +208,11 @@ function engine(initial = {}) {
     configEntry: {id: "haseen.nearby-share", settings: {}, source: "layout", targetSettings: {}},
     settingsSource: "layout",
     settingsWritable: true,
+    pluginSettings: {},
+    downloadDir: "",
+    homeDir: "/home/someone",
+    saveDirectory: "",
+    restartPending: false,
     receiverConfigured: true,
     openViewCount: 1,
     anyViewOpen: true,
@@ -232,9 +240,30 @@ function engine(initial = {}) {
     errorText: "",
     incomingQueue: [],
     incomingText: "",
+    incomingTextSender: "",
     incomingTextPending: false,
+    incomingTextQueue: [],
     lastReceivedPath: "",
+    receivedSession: "",
+    receivedFileCount: 0,
+    receivedFile: "",
+    receivedFileType: "",
+    receivedPreview: "",
+    receivedTop: "",
+    receivedTopMixed: false,
+    receivedShowPath: "",
+    receivedShowMode: "",
+    receivedSummary: "",
+    sentSummary: "",
+    pluginDir: "/plugin",
+    transferWasOutgoing: false,
+    fileTypeProbe: {running: false, path: ""},
+    previewMaker: {running: false, path: ""},
     progress: 0,
+    rateSamples: [],
+    lastEndedIncomingSession: "",
+    lastIncomingNotification: null,
+    progressDetail: "",
     transferName: "",
     transferPeer: "",
     activeIncomingSession: "",
@@ -247,6 +276,7 @@ function engine(initial = {}) {
     incomingPinError: "",
     transferSequence: 0,
     maxOutgoingTextBytes: 1024 * 1024,
+    maxOutgoingCommandBytes: 2 * 1024 * 1024 - 1024,
     ...initial,
   }
   Object.defineProperty(context, "incoming", {get() { return Model.currentIncoming(context.incomingQueue) }})
@@ -277,14 +307,23 @@ function engine(initial = {}) {
   return context
 }
 
+// An incoming-transfer notification goes through a small bash wrapper that
+// adds the click action and falls back to the plain notification. Unwrap it
+// so the assertions below read the notification helper's own arguments.
+function notificationArgs(command) {
+  const argv = Array.from(command)
+  return argv[0] === "bash" ? ["omarchy-notification-send", ...argv.slice(5)] : argv
+}
+
 function notificationTitles(state) {
   return state.notified
+    .map(notificationArgs)
     .filter(command => command[0] === "omarchy-notification-send")
     .map(command => command[5])
 }
 
 function notificationCommands(state) {
-  return state.notified.map(command => Array.from(command))
+  return state.notified.map(notificationArgs)
 }
 
 {
@@ -637,10 +676,13 @@ function incoming(requestId, sender = requestId) {
   assert.deepEqual(notificationCommands(state), [[
     "omarchy-notification-send", "--app-name", "Nearby",
     "--urgency", "normal",
-    "Incoming transfer", "Alice wants to send unseen.txt",
+    "Incoming transfer", "From Alice: unseen.txt",
   ]], "an incoming transfer must keep its identity and contents through Omarchy's notification helper")
   assert.deepEqual(notificationTitles(state), ["Incoming transfer"],
     "a closed panel is the case the notification exists for")
+  assert.deepEqual(Array.from(state.notified[0]), Model.incomingNotificationCommand("unseen", [
+    "--app-name", "Nearby", "--urgency", "normal", "Incoming transfer", "From Alice: unseen.txt",
+  ]), "clicking an incoming-transfer notification must ask the service to show that request")
 }
 
 // Open is not the same as displayed. A request that arrives while the panel is
@@ -681,7 +723,74 @@ for (const busy of ["sending", "receiving", "pin"]) {
     "--urgency", "normal",
     "Text received", "From Alice",
   ]], "received text must keep its identity and contents through Omarchy's notification helper")
+  assert.equal(state.notified[0][0], "omarchy-notification-send",
+    "received text has no request to reopen, so its notification keeps no click action")
   assert.deepEqual(notificationTitles(state), ["Text received"])
+}
+
+// The click action of an incoming-transfer notification only opens the panel,
+// and only while the request it announced is still pending. A click after it
+// expired, was declined or accepted, or from the notification history, must do
+// nothing rather than open a panel about something that is gone.
+{
+  const summoned = []
+  const shell = {summon: (id, args) => { summoned.push([id, args]); return true }}
+  const state = engine({viewState: "nearby", anyViewOpen: false, openViewCount: 0, shell})
+  state.handleEvent(incoming("first"))
+  state.handleEvent(incoming("second"))
+  assert.equal(state.showIncomingRequest("second"), "ok",
+    "a request still queued behind another is pending and must open the panel")
+  assert.equal(state.showIncomingRequest("first"), "ok")
+  assert.deepEqual(summoned, [["haseen.nearby-share", "{}"], ["haseen.nearby-share", "{}"]])
+  assert.deepEqual(state.sent, [], "showing a request must never accept or decline it")
+
+  summoned.length = 0
+  state.handleEvent({event: "incoming_expired", requestId: "first"})
+  assert.equal(state.showIncomingRequest("first"), "expired")
+  state.declineIncoming()
+  assert.equal(state.showIncomingRequest("second"), "expired")
+  assert.equal(state.showIncomingRequest("never-seen"), "expired")
+  assert.equal(state.showIncomingRequest(""), "expired")
+  assert.deepEqual(summoned, [], "a request that is gone must not open the panel")
+
+  state.handleEvent(incoming("third"))
+  state.acceptIncoming()
+  state.handleEvent({event: "incoming_accepted", requestId: "third"})
+  assert.equal(state.showIncomingRequest("third"), "expired")
+  assert.deepEqual(summoned, [], "an accepted request is no longer pending")
+}
+
+assert.match(source, /IpcHandler\s*\{[\s\S]*?function showRequest\(requestId: string\): string \{ return root\.showIncomingRequest\(requestId\) \}/,
+  "the notification's click action reaches the service through the haseen.nearby-share IPC target")
+
+// omarchy-notification-send takes options before and after its positionals and
+// treats a description that looks like one of its options (`--image=…`,
+// `--urgency=…`, `--exec`) as that option, and the shell renders the body as
+// StyledText. A peer alias or file name must therefore never start the body or
+// reach it as markup.
+{
+  const hostile = ["--image=http://192.0.2.1/x?", "--urgency=bogus", "--exec", "-g",
+    "<a href=\"http://192.0.2.1\">Alice</a>", "<font size=\"7\">Alice</font> & co"]
+  for (const sender of hostile) {
+    for (const event of [
+      incoming("hostile-" + hostile.indexOf(sender), sender),
+      {event: "incoming_request", requestId: "named-" + hostile.indexOf(sender), sender: "Bob",
+        files: [{id: "1", name: sender, size: 1}], total: 1},
+      {event: "incoming_text", sender, text: "hello"},
+    ]) {
+      const state = engine({viewState: "sending", anyViewOpen: false})
+      state.handleEvent(event)
+      const commands = notificationCommands(state)
+      assert.equal(commands.length, 1)
+      const [, , , , , headline, body] = commands[0]
+      assert.ok(headline === "Incoming transfer" || headline === "Text received")
+      assert.match(body, /^From /, `a notification body must start with fixed text, got ${JSON.stringify(body)}`)
+      assert.doesNotMatch(body, /[<>]|&(?!amp;|lt;|gt;)/,
+        `remote text must reach the notification body escaped, got ${JSON.stringify(body)}`)
+      assert.equal(commands[0].length, 7, "remote text must stay a single argument")
+    }
+  }
+  assert.equal(Model.notificationText("<b>A & B</b>"), "&lt;b&gt;A &amp; B&lt;/b&gt;")
 }
 
 // Its held case is an outgoing transfer in flight: the text is kept until the
@@ -863,7 +972,7 @@ for (const busy of ["sending", "receiving", "pin"]) {
 }
 
 {
-  const state = engine({viewState: "receiving"})
+  const state = engine({viewState: "receiving", saveDirectory: "/home/someone/Downloads"})
   state.handleEvent({event: "incoming_cancelled", sessionId: "session-a"})
   assert.equal(state.viewState, "error")
   assert.equal(state.activeIncomingSession, "")
@@ -872,7 +981,7 @@ for (const busy of ["sending", "receiving", "pin"]) {
 }
 
 {
-  const state = engine({viewState: "receiving"})
+  const state = engine({viewState: "receiving", saveDirectory: "/home/someone/Downloads"})
   state.handleEvent({event: "incoming_progress", sessionId: "a", name: "a.txt", sender: "Alice", bytes: 1, total: 2})
   state.handleEvent({event: "incoming_cancelled", sessionId: "a"})
   state.handleEvent({event: "incoming_progress", sessionId: "a", name: "a.txt", sender: "Alice", bytes: 2, total: 2})
@@ -881,11 +990,193 @@ for (const busy of ["sending", "receiving", "pin"]) {
 }
 
 {
-  const state = engine({viewState: "receiving"})
+  const state = engine({viewState: "receiving", saveDirectory: "/home/someone/Downloads"})
   state.handleEvent({event: "incoming_progress", sessionId: "b", name: "b.txt", sender: "Bob", bytes: 1, total: 2})
   state.handleEvent({event: "incoming_progress", sessionId: "a", name: "a.txt", sender: "Alice", bytes: 2, total: 2})
   assert.equal(state.activeIncomingSession, "b")
   assert.equal(state.transferName, "b.txt")
+}
+
+// One received file is offered for preview and copy once its result is on
+// screen, and its type is asked of the file rather than of the sender.
+function received(sessionId, path) {
+  return {event: "file_received", sessionId, path, name: path.slice(path.lastIndexOf("/") + 1), sender: "Phone", size: 1}
+}
+// The probe command exiting, the way Quickshell reports it: running is false
+// again by the time the handler is called.
+function probeExits(state, code, type) {
+  state.fileTypeProbe.running = false
+  state.fileTypeProbed(code, type)
+}
+{
+  const state = engine({viewState: "receiving", saveDirectory: "/home/someone/Downloads"})
+  state.handleEvent(received("a", "/home/someone/Downloads/photo.jpg"))
+  assert.equal(state.receivedFile, "", "a file is not offered while its session is still running")
+  state.handleEvent({event: "incoming_done", sessionId: "a"})
+  assert.equal(state.viewState, "success")
+  assert.equal(state.receivedFile, "/home/someone/Downloads/photo.jpg")
+  assert.equal(state.fileTypeProbe.path, "/home/someone/Downloads/photo.jpg")
+  assert.equal(state.fileTypeProbe.running, true)
+  assert.equal(state.receivedFileType, "", "nothing is previewable until the probe has answered")
+  assert.equal(state.cursors.at(-1), 1, "Copy, under the folder row, is the default action for a received file")
+  assert.equal(state.receivedShowPath, "/home/someone/Downloads/photo.jpg")
+  assert.equal(state.receivedShowMode, "item", "one received file is selected in its folder")
+}
+{
+  const state = engine({viewState: "receiving", saveDirectory: "/home/someone/Downloads"})
+  state.handleEvent(received("a", "/home/someone/Downloads/one.jpg"))
+  state.handleEvent(received("a", "/home/someone/Downloads/two.jpg"))
+  state.handleEvent({event: "incoming_done", sessionId: "a"})
+  assert.equal(state.viewState, "success")
+  assert.equal(state.receivedFile, "", "a session of several files keeps the plain result")
+  assert.equal(state.fileTypeProbe.running, false)
+}
+{
+  // The count belongs to the session: an earlier receive must not make the
+  // next single file look like the second of two.
+  const state = engine({viewState: "receiving", saveDirectory: "/home/someone/Downloads"})
+  state.handleEvent(received("a", "/home/someone/Downloads/first.jpg"))
+  state.handleEvent({event: "incoming_done", sessionId: "a"})
+  state.viewState = "receiving"
+  state.handleEvent(received("b", "/home/someone/Downloads/second.png"))
+  state.handleEvent({event: "incoming_done", sessionId: "b"})
+  assert.equal(state.receivedFile, "/home/someone/Downloads/second.png")
+
+  // The probe for the first file is still running, as Quickshell leaves it
+  // until the command exits. Its answer belongs to a file that is no longer
+  // shown, and the second file must still get a probe of its own.
+  assert.equal(state.fileTypeProbe.path, "/home/someone/Downloads/first.jpg")
+  probeExits(state, 0, "image/jpeg")
+  assert.equal(state.receivedFileType, "", "an answer about the first file must not label the second")
+  assert.equal(state.fileTypeProbe.path, "/home/someone/Downloads/second.png")
+  assert.equal(state.fileTypeProbe.running, true, "the file that arrived during a probe must be probed after it")
+  probeExits(state, 0, "image/png")
+  assert.equal(state.receivedFileType, "image/png")
+  assert.equal(state.fileTypeProbe.running, false, "an answer about the file on screen ends the probing")
+}
+{
+  // A probe that fails only withholds the preview, and one that outlives the
+  // result has nothing left to probe.
+  const state = engine({viewState: "receiving", saveDirectory: "/home/someone/Downloads"})
+  state.handleEvent(received("a", "/home/someone/Downloads/photo.jpg"))
+  state.handleEvent({event: "incoming_done", sessionId: "a"})
+  probeExits(state, 1, "")
+  assert.equal(state.receivedFileType, "")
+  assert.equal(state.fileTypeProbe.running, false)
+  state.handleEvent(received("b", "/home/someone/Downloads/other.jpg"))
+  state.receivedFile = ""
+  state.fileTypeProbe.running = true
+  probeExits(state, 0, "image/jpeg")
+  assert.equal(state.receivedFileType, "")
+  assert.equal(state.fileTypeProbe.running, false)
+}
+// The preview shows what the probe identified. A type the shell draws is shown
+// from the received file itself; a phone format it cannot decode is first
+// converted to a PNG by a separate process, whose answer must belong to the
+// file still on screen.
+function previewExits(state, code, path) {
+  state.previewMaker.running = false
+  state.previewMade(code, path)
+}
+{
+  const state = engine({viewState: "receiving", saveDirectory: "/home/someone/Downloads"})
+  state.handleEvent(received("a", "/home/someone/Downloads/photo.jpg"))
+  state.handleEvent({event: "incoming_done", sessionId: "a"})
+  assert.equal(state.receivedPreview, "", "nothing is shown before the probe answers")
+  probeExits(state, 0, "image/jpeg")
+  assert.equal(state.receivedPreview, "/home/someone/Downloads/photo.jpg")
+  assert.equal(state.previewMaker.running, false, "a type the shell draws needs no conversion")
+}
+{
+  const state = engine({viewState: "receiving", saveDirectory: "/home/someone/Downloads"})
+  state.handleEvent(received("a", "/home/someone/Downloads/IMG_0001.HEIC"))
+  state.handleEvent({event: "incoming_done", sessionId: "a"})
+  probeExits(state, 0, "image/heic")
+  assert.equal(state.receivedPreview, "", "a HEIC photo is never handed to the shell's decoder")
+  assert.equal(state.previewMaker.path, "/home/someone/Downloads/IMG_0001.HEIC")
+  assert.equal(state.previewMaker.running, true)
+  previewExits(state, 0, "/run/user/1000/omarchy-nearby/previews/preview-abc.png")
+  assert.equal(state.receivedPreview, "/run/user/1000/omarchy-nearby/previews/preview-abc.png")
+  assert.equal(state.receivedFileType, "image/heic", "Copy still treats it as a picture")
+}
+{
+  // A conversion that fails only withholds the preview.
+  const state = engine({viewState: "receiving", saveDirectory: "/home/someone/Downloads"})
+  state.handleEvent(received("a", "/home/someone/Downloads/broken.avif"))
+  state.handleEvent({event: "incoming_done", sessionId: "a"})
+  probeExits(state, 0, "image/avif")
+  previewExits(state, 1, "")
+  assert.equal(state.receivedPreview, "")
+  assert.equal(state.previewMaker.running, false)
+}
+{
+  // A conversion still running for an earlier file must not show it under
+  // the next one, and the next one gets its own conversion afterwards.
+  const state = engine({viewState: "receiving", saveDirectory: "/home/someone/Downloads"})
+  state.handleEvent(received("a", "/home/someone/Downloads/first.heic"))
+  state.handleEvent({event: "incoming_done", sessionId: "a"})
+  probeExits(state, 0, "image/heic")
+  assert.equal(state.previewMaker.path, "/home/someone/Downloads/first.heic")
+  state.viewState = "receiving"
+  state.handleEvent(received("b", "/home/someone/Downloads/second.heic"))
+  state.handleEvent({event: "incoming_done", sessionId: "b"})
+  probeExits(state, 0, "image/heic")
+  assert.equal(state.previewMaker.path, "/home/someone/Downloads/first.heic", "a busy converter is not restarted")
+  previewExits(state, 0, "/run/user/1000/omarchy-nearby/previews/preview-first.png")
+  assert.equal(state.receivedPreview, "", "the first file's preview must not appear under the second")
+  assert.equal(state.previewMaker.path, "/home/someone/Downloads/second.heic")
+  assert.equal(state.previewMaker.running, true)
+  previewExits(state, 0, "/run/user/1000/omarchy-nearby/previews/preview-second.png")
+  assert.equal(state.receivedPreview, "/run/user/1000/omarchy-nearby/previews/preview-second.png")
+
+  // A late answer after the result was dismissed has nothing to attach to.
+  state.receivedFile = ""
+  state.receivedPreview = ""
+  state.previewMaker.path = "/home/someone/Downloads/second.heic"
+  previewExits(state, 0, "/run/user/1000/omarchy-nearby/previews/preview-late.png")
+  assert.equal(state.receivedPreview, "")
+  assert.equal(state.previewMaker.running, false)
+}
+assert.match(source, /command: \[root\.pluginDir \+ "\/bin\/nearby-preview-image", previewMaker\.path\]/,
+  "the received path must reach the preview converter as one argument, never through a shell")
+
+{
+  // A receive that finishes behind a queued request never shows its result,
+  // so there is nothing on screen to attach a preview to.
+  const state = engine({viewState: "receiving", saveDirectory: "/home/someone/Downloads"})
+  state.handleEvent(received("a", "/home/someone/Downloads/photo.jpg"))
+  state.handleEvent(incoming("queued"))
+  state.handleEvent({event: "incoming_done", sessionId: "a"})
+  assert.equal(state.viewState, "incoming")
+  assert.equal(state.receivedFile, "")
+  assert.equal(state.fileTypeProbe.running, false)
+}
+{
+  // A sender that delivers nothing still completes; the previous session's
+  // path must not be offered as this one's file.
+  const state = engine({viewState: "receiving", lastReceivedPath: "/home/someone/Downloads/old.jpg", receivedSession: "old", receivedFileCount: 1})
+  state.handleEvent({event: "incoming_progress", sessionId: "empty", name: "x", sender: "Phone", bytes: 0, total: 0})
+  state.handleEvent({event: "incoming_done", sessionId: "empty"})
+  assert.equal(state.viewState, "success")
+  assert.equal(state.receivedFile, "")
+}
+assert.match(source, /onViewStateChanged: if \(viewState !== "success"\) \{ receivedFile = ""; receivedFileType = ""; receivedPreview = ""; receivedShowPath = ""; receivedShowMode = "" \}/,
+  "leaving the result must withdraw the file and its preview, so a later result cannot show them")
+assert.match(source, /command: \["file", "--brief", "--mime-type", "--", fileTypeProbe\.path\]/,
+  "the type must come from the bytes, with the path kept from being read as an option")
+assert.match(source, /owner\.fileTypeProbed\(code, String\(fileTypeOutput\.text \|\| ""\)\.trim\(\)\)/,
+  "the probe's answer must go through the check that it is still about the file on screen")
+
+{
+  const state = engine({viewState: "sending", outgoingTransferId: "tx-1", transferName: "first.txt"})
+  state.handleEvent({event: "outgoing_progress", transferId: "tx-1", name: "second.txt", bytes: 10, total: 100})
+  assert.equal(state.transferName, "second.txt")
+  assert.equal(state.progress, 0.1)
+  state.handleEvent({event: "outgoing_progress", transferId: "old", name: "stale.txt", bytes: 90, total: 100})
+  assert.equal(state.transferName, "second.txt", "a late transfer must not change the active file name")
+  assert.equal(state.progress, 0.1)
+  state.handleEvent({event: "outgoing_progress", transferId: "tx-1", bytes: 20, total: 100})
+  assert.equal(state.transferName, "second.txt", "progress without a name retains the active file")
 }
 
 {
@@ -899,6 +1190,132 @@ for (const busy of ["sending", "receiving", "pin"]) {
   state.declineIncoming()
   assert.equal(state.viewState, "text", "deferred text must follow the last queued file request")
   assert.equal(state.incomingText, "deferred")
+}
+
+// Received text on screen is the only copy there is: an offer that arrives
+// before it was copied must hold it, not discard it.
+{
+  const state = engine()
+  state.handleEvent({event: "incoming_text", sender: "Alice", text: "code 4821"})
+  state.handleEvent(incoming("files"))
+  assert.equal(state.viewState, "incoming", "a new offer still takes the view")
+  state.declineIncoming()
+  assert.equal(state.viewState, "text", "declining the offer must return to the text it interrupted")
+  assert.equal(state.incomingText, "code 4821")
+}
+
+{
+  const state = engine()
+  state.handleEvent({event: "incoming_text", sender: "Alice", text: "code 4821"})
+  state.handleEvent(incoming("r-2", "Bob"))
+  state.acceptIncoming()
+  state.handleEvent({event: "incoming_accepted", requestId: "r-2"})
+  state.handleEvent({event: "incoming_progress", sessionId: "s-1", name: "photo.jpg", sender: "Bob", bytes: 1, total: 1})
+  state.handleEvent({event: "incoming_done", sessionId: "s-1"})
+  assert.equal(state.viewState, "text", "a finished receive must return to the text it interrupted")
+  assert.equal(state.incomingText, "code 4821")
+  state.noteTextCopied()
+  assert.equal(state.transferPeer, "Alice", "the copied text is from its own sender, not the later one")
+}
+
+// Accepts the text request on screen, as its sender then delivers it.
+function acceptText(state, requestId, sender, text) {
+  state.acceptIncoming()
+  state.handleEvent({event: "incoming_accepted", requestId})
+  state.handleEvent({event: "incoming_text", sender, text})
+}
+
+// A second text must not overwrite one that has not been copied: it shows
+// first, and the earlier one returns after it.
+{
+  const state = engine()
+  state.handleEvent({event: "incoming_text", sender: "Alice", text: "one"})
+  state.handleEvent(incoming("r-2", "Carol"))
+  acceptText(state, "r-2", "Carol", "two")
+  assert.equal(state.viewState, "text")
+  assert.equal(state.incomingText, "two", "the text just accepted is shown")
+  state.noteTextCopied()
+  assert.equal(state.transferPeer, "Carol")
+  state.finishTerminal()
+  assert.equal(state.viewState, "text", "the earlier text returns once the newer one is copied")
+  assert.equal(state.incomingText, "one")
+  state.noteTextCopied()
+  assert.equal(state.transferPeer, "Alice")
+  state.finishTerminal()
+  assert.equal(state.viewState, "nearby")
+}
+
+// Dismissing without copying returns to the earlier text too.
+{
+  const state = engine()
+  state.handleEvent({event: "incoming_text", sender: "Alice", text: "one"})
+  state.handleEvent(incoming("r-2", "Carol"))
+  acceptText(state, "r-2", "Carol", "two")
+  state.finishText()
+  assert.equal(state.viewState, "text")
+  assert.equal(state.incomingText, "one")
+  state.finishText()
+  assert.equal(state.viewState, "nearby")
+  assert.equal(state.incomingText, "")
+}
+
+// A request that arrived while a text was being delivered must not be left
+// queued behind it with nothing on screen to answer it.
+{
+  const state = engine()
+  state.handleEvent(incoming("r-1", "Alice"))
+  state.acceptIncoming()
+  state.handleEvent({event: "incoming_accepted", requestId: "r-1"})
+  state.handleEvent(incoming("r-2", "Bob"))
+  state.notified.length = 0
+  state.handleEvent({event: "incoming_text", sender: "Alice", text: "hello"})
+  assert.equal(state.viewState, "incoming", "the waiting request takes the view")
+  assert.equal(state.incoming.requestId, "r-2")
+  assert.deepEqual(notificationTitles(state), [strings.t("status.textReceived")], "a text held behind a request is announced")
+  state.declineIncoming()
+  assert.equal(state.viewState, "text", "the held text is shown once the request is answered")
+  assert.equal(state.incomingText, "hello")
+}
+
+// A failed copy must not cost the text: it returns for another try.
+{
+  const state = engine()
+  state.handleEvent({event: "incoming_text", sender: "Alice", text: "one"})
+  state.failTextCopy("no clipboard")
+  assert.equal(state.viewState, "error")
+  assert.equal(state.errorText, "no clipboard")
+  state.finishTerminal()
+  assert.equal(state.viewState, "text", "the text returns once the failure is dismissed")
+  assert.equal(state.incomingText, "one")
+  assert.equal(state.incomingTextSender, "Alice")
+}
+
+// A held text survives the helper stopping: it was already received.
+{
+  const state = engine()
+  state.handleEvent({event: "incoming_text", sender: "Alice", text: "one"})
+  state.handleEvent(incoming("r-2", "Bob"))
+  state.handleBackendExit(1)
+  assert.equal(state.viewState, "error")
+  state.finishTerminal()
+  assert.equal(state.viewState, "text", "the held text returns once the failure is dismissed")
+  assert.equal(state.incomingText, "one")
+}
+
+// Nor may a text take the view from a receive in progress, whose next
+// progress event would retake it and leave the text unreachable.
+{
+  const state = engine()
+  state.handleEvent(incoming("r-1", "Bob"))
+  state.acceptIncoming()
+  state.handleEvent({event: "incoming_accepted", requestId: "r-1"})
+  state.handleEvent({event: "incoming_progress", sessionId: "s-1", name: "photo.jpg", sender: "Bob", bytes: 1, total: 2})
+  state.handleEvent({event: "incoming_text", sender: "Alice", text: "hello"})
+  assert.equal(state.viewState, "receiving")
+  assert.equal(state.transferPeer, "Bob", "a held text must not rename the transfer on screen")
+  state.handleEvent({event: "incoming_done", sessionId: "s-1"})
+  assert.equal(state.viewState, "text", "the held text is shown when the receive ends")
+  assert.equal(state.incomingText, "hello")
 }
 
 {
@@ -1041,6 +1458,8 @@ for (const busy of ["sending", "receiving", "pin"]) {
   assert.match(state.errorText, /security settings are invalid/i)
   assert.match(state.errorText, /settings\.json/)
   assert.match(state.errorText, /XDG state directory/i)
+  assert.match(state.errorText, /preserving your incoming PIN/i)
+  assert.doesNotMatch(state.errorText, /remove|delete/i)
   assert.deepEqual(restarts, [],
     "a persistent security configuration error must fail closed without a retry loop")
 }
@@ -1103,6 +1522,155 @@ for (const busy of ["sending", "receiving", "pin"]) {
   }
   assert.deepEqual(observed, [false, false, false],
     "a persisted off receiver must not become eligible at any point during startup")
+}
+
+// Upstream's receive-folder tests, on this fork's settings plumbing: the entry
+// and its write target come from Model.barEntry, not shell.shellConfig.
+// The folder for received files is one more setting of the entry. Choosing it
+// writes the entry and nothing else: the restart follows from the config
+// changing, so a hand-edited shell.json takes the same path as the panel.
+{
+  const config = {version: 1, bar: {layout: {right: [{id: "haseen.nearby-share", receiverEnabled: true}]}}, plugins: []}
+  const entry = Model.barEntry(config, "haseen.nearby-share")
+  const writes = []
+  const state = engine({
+    configEntry: entry,
+    pluginSettings: entry.settings,
+    shell: {updateEntryInline: (id, settings) => { writes.push(JSON.parse(JSON.stringify(settings))); return true }},
+  })
+  state.setDownloadDir("/home/someone/Pictures/Phone")
+  assert.deepEqual(writes, [{receiverEnabled: true, downloadDir: "/home/someone/Pictures/Phone"}],
+    "the chosen folder must be persisted beside the settings already on the entry")
+  assert.equal(state.sent.length, 0, "choosing a folder must not stop the helper before the config has changed")
+  state.setDownloadDir("relative/path")
+  state.setDownloadDir("")
+  assert.equal(writes.length, 1, "only an absolute path is a folder the helper would use")
+  state.downloadDir = "/home/someone/Pictures/Phone"
+  state.setDownloadDir("/home/someone/Pictures/Phone")
+  assert.equal(writes.length, 1, "choosing the folder already in use must not rewrite the config")
+}
+assert.match(source, /readonly property string downloadDir: Model\.downloadDirIn\(pluginSettings\)\n\s*onDownloadDirChanged: restartBackend\(\)/,
+  "a changed folder must restart the helper, which reads its download directory once")
+assert.match(source, /environment: root\.downloadDir !== ""\n\s*\? \(\{ "HOSTNAME": root\.advertisedName, "XDG_DOWNLOAD_DIR": root\.downloadDir \}\)\n\s*: \(\{ "HOSTNAME": root\.advertisedName \}\)/,
+  "the chosen folder reaches the helper as XDG_DOWNLOAD_DIR beside the fork's HOSTNAME, and no choice leaves its XDG lookup alone")
+{
+  // Applying a new folder is a helper restart through the bounded restart
+  // that already covers a helper stopping on its own.
+  let restarts = 0
+  const state = engine({viewState: "nearby", backendRestart: {attempts: 0, interval: 0, restart: () => { restarts++ }, stop: () => {}}})
+  state.root = state
+  state.restartBackend()
+  assert.deepEqual(state.sent, [{command: "shutdown"}])
+  assert.equal(state.restartPending, true)
+  state.backend.running = false
+  state.handleBackendExit(0)
+  assert.equal(restarts, 1, "the helper must come back after applying the folder")
+  assert.equal(state.restartPending, false)
+  assert.equal(state.statusText, "Restarting…", "a restart the user asked for must not read as a failure")
+  assert.equal(state.viewState, "nearby")
+  // The next exit is an ordinary one again.
+  state.handleBackendExit(0)
+  assert.equal(state.statusText, "Receiver stopped")
+}
+{
+  // A receiver that gave up on a folder it could not create has no helper to
+  // stop. A changed folder gives it its attempts back and starts it.
+  let restarts = 0
+  const stopped = () => ({
+    backendReady: false, statusText: "Could not start", errorText: "Nearby receiver could not start.",
+    backend: {running: false, write: () => { throw new Error("no helper to write to") }},
+    backendRestart: {attempts: 4, interval: 8000, restart: () => { restarts++ }, stop: () => {}},
+  })
+  const state = engine(stopped())
+  state.restartBackend()
+  assert.equal(restarts, 1, "a receiver that gave up must start again once the folder changes")
+  assert.equal(state.backendRestart.attempts, 0)
+  assert.equal(state.backendRestart.interval, 0)
+  assert.equal(state.restartPending, false)
+  assert.equal(state.statusText, "Starting receiver…")
+  assert.equal(state.errorText, "", "the failure of the previous folder must not stay on screen")
+  for (const reason of [{receiverEnabled: false}, {backendVersionMismatch: true}, {helperMissing: true}]) {
+    const held = engine({...stopped(), ...reason})
+    held.restartBackend()
+    assert.equal(restarts, 1, `${Object.keys(reason)[0]} keeps the receiver stopped whatever the folder is`)
+    assert.equal(held.statusText, "Could not start")
+  }
+  const stopping = engine({shutdownPending: true})
+  stopping.restartBackend()
+  assert.equal(stopping.sent.length, 0, "a receiver being turned off must not be restarted")
+  assert.equal(stopping.restartPending, false)
+}
+{
+  // Turning the receiver off while a restart is pending must win.
+  const state = engine({viewState: "nearby", shell: {updateEntryInline: () => true}})
+  state.root = state
+  state.restartBackend()
+  state.toggleReceiver()
+  state.backend.running = false
+  state.handleBackendExit(0)
+  assert.equal(state.statusText, "Turned off")
+  assert.equal(state.restartPending, false)
+}
+{
+  const state = engine({backendReady: false, backendAcceptedThisRun: false})
+  state.handleEvent({event: "ready", helperVersion: "1.0.4", directory: "/home/someone/Pictures/Phone"})
+  assert.equal(state.saveDirectory, "/home/someone/Pictures/Phone",
+    "the panel shows the directory the helper resolved, not the one it was asked for")
+}
+{
+  // The helper does not say why it stopped before it was ready. With a chosen
+  // folder the message has to name it and the way back, because the row that
+  // changes it is hidden while the receiver is down.
+  const state = engine({
+    downloadDir: "/run/media/someone/Stick/in", backendAcceptedThisRun: false,
+    backendRestart: {attempts: 4, interval: 0, restart: () => {}, stop: () => {}},
+    backend: {running: false, write: () => {}},
+  })
+  state.root = state
+  state.handleBackendExit(1)
+  assert.equal(state.statusText, "Could not start")
+  assert.match(state.errorText, /\/run\/media\/someone\/Stick\/in/)
+  assert.match(state.errorText, /Use Downloads/)
+}
+{
+  // Going back to Downloads removes the setting. Writing ~/Downloads instead
+  // would pin that folder and stop following user-dirs.dirs.
+  const config = {version: 1, bar: {layout: {right: [{id: "haseen.nearby-share", receiverEnabled: true, downloadDir: "/data/in"}]}}, plugins: []}
+  const entry = Model.barEntry(config, "haseen.nearby-share")
+  const writes = []
+  const state = engine({
+    configEntry: entry, pluginSettings: entry.settings, downloadDir: "/data/in",
+    shell: {updateEntryInline: (id, settings) => { writes.push(settings); return true }},
+  })
+  state.useDownloads()
+  assert.equal(writes.length, 1)
+  assert.deepEqual(Object.keys(writes[0]), ["receiverEnabled"],
+    "the entry must lose downloadDir and keep its other settings")
+  state.downloadDir = ""
+  state.useDownloads()
+  assert.equal(writes.length, 1, "with no folder chosen there is nothing to remove")
+}
+{
+  // The home folder and the folders above it are refused, with the reason.
+  const writes = []
+  const state = engine({viewState: "nearby", shell: {updateEntryInline: (id, settings) => { writes.push(settings); return true }}})
+  for (const path of ["/home/someone", "/home/someone/", "/home", "/", "/home/someone/Pictures/.."]) {
+    state.viewState = "nearby"
+    state.errorText = ""
+    state.setDownloadDir(path)
+    assert.equal(state.viewState, "error", `${path} must be refused where the user can read why`)
+    assert.equal(state.statusText, "Folder not used")
+    assert.match(state.errorText, /home folder/)
+  }
+  state.viewState = "incoming"
+  state.errorText = ""
+  state.setDownloadDir("/home/someone")
+  assert.equal(state.viewState, "incoming", "the refusal must not replace a request that arrived while the chooser was open")
+  assert.equal(writes.length, 0, "a refused folder must not be persisted")
+  state.viewState = "nearby"
+  state.setDownloadDir("/home/someone/Pictures")
+  assert.equal(writes.length, 1, "a folder inside the home folder is an ordinary choice")
+  assert.equal(state.viewState, "nearby")
 }
 
 // A stand-in for the surface the host hands an installed third-party plugin:
@@ -1226,6 +1794,28 @@ function nearbyEngine(document, extra = {}) {
   assert.equal(Model.receiverEnabledIn(reread(state, api)), true)
   assert.equal(backendEligible({receiverConfigured: true, receiverEnabled: true, pluginVersion: "1.0.6-dev"}), true)
   assert.equal(api.document.plugins.length, 1, "and toggling must not duplicate the marker")
+}
+
+{
+  // Upstream 1.2.16: the receiver writes "off" only after the helper stops, so
+  // a write that cannot land must be refused before stopping it, or the helper
+  // goes down with the entry still saying on. Here that is an entry a drawer
+  // hosts with no plugins[] marker beside it, which the host never writes.
+  const {state, api} = nearbyEngine({version: 1,
+    bar: {layout: {right: [{id: "t1nk33r.nook", items: [{id: "haseen.nearby-share"}]}]}},
+    plugins: [{id: "t1nk33r.nook"}]}, {viewState: "nearby"})
+  state.toggleReceiver()
+  assert.equal(state.shutdownPending, false, "the helper must keep running when the off state cannot be saved")
+  assert.equal(state.sent.length, 0)
+  assert.deepEqual(api.writes, [])
+  assert.equal(state.viewState, "error")
+  assert.match(state.errorText, /\{"id":"haseen\.nearby-share"\}/, "the error must give the exact entry to write")
+
+  state.viewState = "receiving"
+  state.errorText = ""
+  state.toggleReceiver()
+  assert.equal(state.viewState, "receiving", "the notice must not replace a transfer's view")
+  assert.equal(state.errorText, "")
 }
 
 {
@@ -1448,8 +2038,8 @@ for (const live of [{viewState: "receiving"}, {viewState: "sending"},
 // Qt's default AutoText.
 assert.match(extractFunction("noteHostname"), /Model\.displayName\(/,
   "the hostname must be sanitised at ingestion, because its render sink belongs to the UI kit")
-assert.match(source, /environment: \(\{ "HOSTNAME": root\.advertisedName \}\)/,
-  "the helper reads its alias from HOSTNAME at startup, so the chosen name must reach it through the environment")
+assert.equal((source.match(/\{ "HOSTNAME": root\.advertisedName[ ,]/g) || []).length, 2,
+  "the helper reads its alias from HOSTNAME at startup, so the chosen name must reach it through the environment, with or without a chosen folder")
 
 
 // --- nothing calls back into a destroyed engine ------------------------------
@@ -1539,6 +2129,8 @@ for (const file of ["../Service.qml"]) {
         helperUpdater: {launched: false},
         depsOutput: {text: ""},
         scanOutput: {text: ""},
+        fileTypeOutput: {text: ""},
+        previewOutput: {text: ""},
         shellConfigFile: {reload: () => { calls.push("reload") }},
       }
       assert.doesNotThrow(
@@ -1548,6 +2140,438 @@ for (const file of ["../Service.qml"]) {
     if (/\bowner\.[A-Za-z]+\(/.test(handler.body))
       assert.ok(live.length > 0, `${file}: ${handler.name} never reaches a live engine`)
   }
+}
+
+// A directory chooser can finish after an incoming request or outgoing transfer
+// takes the shared service. Neither monitor may restart that active helper.
+for (const busy of [
+  {viewState: "receiving"}, {viewState: "sending"}, {viewState: "pin"},
+  {viewState: "incoming"}, {pendingOutgoing: {kind: "files"}},
+  {activeIncomingSession: "session"}, {incomingPinUpdating: true}, {incomingQueue: [{requestId: "waiting"}]},
+]) {
+  const writes = []
+  const state = engine({...busy, downloadDir: "/data/current",
+    shell: {updateEntryInline: (id, settings) => { writes.push(settings); return true }}})
+  const originalView = state.viewState
+  state.setDownloadDir("/data/new")
+  state.useDownloads()
+  assert.equal(writes.length, 0, "a late folder action must not persist settings during an active operation")
+  assert.equal(state.sent.length, 0, "a late folder action must not shut down the active helper")
+  assert.equal(state.viewState, originalView)
+}
+
+
+// Direction is state, independent of the translated success message.
+{
+  const state = engine({viewState:'sending'})
+  state.finishOutgoing('success','Enviado',true)
+  assert.equal(state.transferWasOutgoing,true)
+  state.finishIncoming('success','Recibido',true)
+  assert.equal(state.transferWasOutgoing,false)
+  state.transferWasOutgoing=true
+  state.viewState='text'
+  state.noteTextCopied()
+  assert.equal(state.transferWasOutgoing,false)
+}
+// Translate the whole notification sentence without expanding remote %N or
+// letting peer aliases/filenames introduce notification markup.
+{
+  const spanish = require('../i18n/es-MX.json')
+  const translated = {...strings, t(key,args) {
+    const text = spanish[key]
+    assert.equal(typeof text,'string')
+    return text.replace(/%(\d+)/g,(match,n) => args && args[Number(n)-1] !== undefined ? String(args[Number(n)-1]) : match)
+  }}
+  const state = engine({anyViewOpen:false,strings:translated})
+  state.handleEvent({event:'incoming_request',requestId:'translated',sender:'<b>%2</b>',files:[{name:'<file>&%1'}]})
+  assert.equal(state.notified[0].at(-2),'Transferencia entrante')
+  assert.equal(state.notified[0].at(-1),'De &lt;b&gt;%2&lt;/b&gt;: &lt;file&gt;&amp;%1')
+}
+
+// IPC status values belong to the protocol, regardless of display language.
+{
+  const state = engine({strings:{...strings,t:() => 'desconocido'}})
+  assert.equal(state.summonView('summon'),'unknown')
+  state.shell={summon:() => false}
+  assert.equal(state.summonView('summon'),'unknown')
+  state.shell={summon:() => true}
+  assert.equal(state.summonView('summon'),'ok')
+}
+
+// Speed and time left follow the visible transfer's own progress events, and
+// start from nothing for each new transfer.
+{
+  const MiB = 1024 * 1024
+  const clock = {now: 0}
+  const state = engine({viewState: "sending", outgoingTransferId: "tx-1", Date: {now: () => clock.now}})
+  state.handleEvent({event: "outgoing_preparing", transferId: "tx-1", name: "big.iso", target: "Phone"})
+  for (const [time, bytes] of [[0, 0], [1000, 10 * MiB], [2000, 20 * MiB]]) {
+    clock.now = time
+    state.handleEvent({event: "outgoing_progress", transferId: "tx-1", bytes, total: 140 * MiB})
+  }
+  assert.equal(state.progressDetail, "10 MB/s · 15 s left")
+  clock.now = 2500
+  state.handleEvent({event: "outgoing_progress", transferId: "old", bytes: 139 * MiB, total: 140 * MiB})
+  assert.equal(state.progressDetail, "10 MB/s · 15 s left", "a late transfer's progress must not change the speed")
+  state.handleEvent({event: "outgoing_done", transferId: "tx-1"})
+  assert.equal(state.progressDetail, "", "a finished transfer shows no speed")
+  assert.equal(state.rateSamples.length, 0)
+
+  // A receive accepted next starts from nothing, not from the send's samples.
+  state.handleEvent(incoming("next"))
+  state.acceptIncoming()
+  assert.equal(state.progressDetail, "")
+  for (const [time, bytes] of [[10000, 0], [12000, 4 * MiB]]) {
+    clock.now = time
+    state.handleEvent({event: "incoming_progress", sessionId: "rx", name: "a.bin", sender: "Phone", bytes, total: 8 * MiB})
+  }
+  assert.equal(state.progressDetail, "2.0 MB/s · a few seconds left")
+  state.handleEvent({event: "incoming_done", sessionId: "rx"})
+  assert.equal(state.progressDetail, "")
+}
+{
+  // A receive finishing in the background while a send is on screen must not
+  // clear the send's speed.
+  const MiB = 1024 * 1024
+  const clock = {now: 0}
+  const state = engine({viewState: "sending", outgoingTransferId: "tx-1", Date: {now: () => clock.now},
+    pendingOutgoing: {kind: "files", device: {fingerprint: "phone"}, paths: ["/a"]}, activeIncomingSession: "rx"})
+  for (const [time, bytes] of [[0, 0], [2000, 20 * MiB]]) {
+    clock.now = time
+    state.handleEvent({event: "outgoing_progress", transferId: "tx-1", bytes, total: 140 * MiB})
+  }
+  state.handleEvent({event: "incoming_progress", sessionId: "rx", name: "a", sender: "Phone", bytes: 1, total: 2})
+  state.handleEvent({event: "incoming_done", sessionId: "rx"})
+  assert.equal(state.progressDetail, "10 MB/s · 15 s left")
+}
+
+// A text request's notification names it a message and never carries its
+// content, which would otherwise stay in the notification history.
+{
+  const state = engine({viewState: "nearby", anyViewOpen: false})
+  state.handleEvent({event: "incoming_request", requestId: "msg", sender: "Alice",
+    files: [{id: "1", name: "3f2a9c.txt", size: 18, type: "text/plain", preview: "my secret password"}], total: 18})
+  assert.deepEqual(notificationCommands(state), [[
+    "omarchy-notification-send", "--app-name", "Nearby", "--urgency", "normal",
+    "Incoming transfer", "From Alice: Message",
+  ]])
+  assert.doesNotMatch(JSON.stringify(Array.from(state.notified[0])), /secret/)
+}
+
+// Failures shown in the panel use the helper's code, translated, and fall back
+// to its message when there is no code.
+{
+  const state = engine({viewState: "sending", outgoingTransferId: "tx-1",
+    pendingOutgoing: {kind: "files", device: {fingerprint: "phone"}, paths: ["/a"]}})
+  state.handleEvent({event: "outgoing_failed", transferId: "tx-1", code: "declined", message: "Transfer declined"})
+  assert.equal(state.errorText, "The transfer was declined")
+}
+{
+  const state = engine({viewState: "receiving", activeIncomingSession: "rx"})
+  state.handleEvent({event: "incoming_failed", sessionId: "rx", code: "disk_full", message: "No space left on device (os error 28)"})
+  assert.equal(state.errorText, "There is not enough space to save the files")
+}
+{
+  const state = engine({viewState: "receiving", activeIncomingSession: "rx"})
+  state.handleEvent({event: "incoming_failed", sessionId: "rx", message: "Something only an older helper says"})
+  assert.equal(state.errorText, "Something only an older helper says")
+}
+{
+  const state = engine({viewState: "nearby"})
+  state.handleEvent({event: "error", code: "invalid_command", message: "Invalid backend command"})
+  assert.equal(state.errorText, "Nearby could not handle a request")
+}
+{
+  const state = engine({viewState: "incoming_pin_edit", incomingPinUpdating: true, pendingIncomingPinEnabled: true})
+  state.handleEvent({event: "incoming_pin_update_failed", code: "pin_update_failed", message: "Unable to update incoming PIN"})
+  assert.equal(state.incomingPinError, "Unable to update incoming PIN")
+}
+
+// The receiver can stop a transfer it accepted. The command names the session
+// on screen, and the helper's incoming_cancelled finishes it like a cancel from
+// the sender.
+{
+  const state = engine({viewState: "receiving", activeIncomingSession: "rx"})
+  state.cancelIncoming()
+  assert.deepEqual(JSON.parse(JSON.stringify(state.sent)), [{command: "cancel_incoming", session_id: "rx"}])
+  assert.equal(state.viewState, "receiving", "the view changes when the helper confirms")
+  state.handleEvent({event: "incoming_cancelled", sessionId: "rx"})
+  assert.equal(state.viewState, "error")
+  assert.equal(state.errorText, "Transfer cancelled")
+  assert.equal(state.activeIncomingSession, "")
+}
+{
+  // Before its first progress event a receive has no session to name.
+  const state = engine({viewState: "receiving", activeIncomingSession: ""})
+  state.cancelIncoming()
+  assert.equal(state.sent.length, 0)
+}
+
+// A command too large for the helper is refused here. It used to reach the
+// helper, which rejected it, leaving pendingOutgoing set: every later send
+// then did nothing until the helper restarted.
+{
+  const state = engine({viewState: "target"})
+  state.beginOutgoing({kind: "text", device: state.selectedDevice, text: '"'.repeat(1024 * 1024)})
+  assert.equal(state.sent.length, 0, "text that grows past the limit when encoded must not be sent")
+  assert.equal(state.pendingOutgoing, null)
+  assert.equal(state.viewState, "error")
+  assert.match(state.errorText, /maximum 1 MiB/)
+  state.finishTerminal()
+  state.beginOutgoing({kind: "text", device: state.selectedDevice, text: "next"})
+  assert.equal(state.sent.at(-1).command, "send_text", "the next send must still work")
+}
+{
+  const state = engine({viewState: "target"})
+  const paths = Array.from({length: 40000}, (_, i) => `/home/someone/photos/2026/holiday/picture-${i}.jpg`)
+  state.beginOutgoing({kind: "files", device: state.selectedDevice, paths})
+  assert.equal(state.sent.length, 0, "a selection too long for one command must not be sent")
+  assert.equal(state.pendingOutgoing, null)
+  assert.equal(state.errorText, "Too many files or long names: the offer exceeds 2 MiB")
+}
+{
+  // Should the helper refuse one anyway, the send does not stay pending.
+  const state = engine({viewState: "sending", outgoingTransferId: "tx",
+    pendingOutgoing: {kind: "text", device: {fingerprint: "phone"}, text: "x"}})
+  state.handleEvent({event: "error", code: "command_too_long", message: "Backend command exceeds 2 MiB limit"})
+  assert.equal(state.pendingOutgoing, null)
+}
+
+// A session that ended must not be adopted by the next receive: a late event
+// would leave the panel ignoring the real session and stuck on receiving.
+{
+  const state = engine({viewState: "receiving", activeIncomingSession: "A"})
+  state.handleEvent({event: "incoming_cancelled", sessionId: "A"})
+  state.handleEvent(incoming("B"))
+  state.acceptIncoming()
+  state.handleEvent({event: "incoming_accepted", requestId: "B"})
+  state.handleEvent({event: "incoming_progress", sessionId: "A", name: "old", sender: "x", bytes: 0, total: 10})
+  assert.equal(state.activeIncomingSession, "")
+  state.handleEvent({event: "incoming_progress", sessionId: "B", name: "new", sender: "y", bytes: 5, total: 10})
+  state.handleEvent({event: "incoming_done", sessionId: "B"})
+  assert.equal(state.viewState, "success")
+}
+
+// Opening and withdrawing requests in a burst raises one notification. The
+// requests still reach the panel, and the next one after the pause notifies.
+{
+  const clock = {now: 1000}
+  const state = engine({viewState: "nearby", anyViewOpen: false, openViewCount: 0, Date: {now: () => clock.now}})
+  for (let i = 0; i < 200; i++) {
+    state.handleEvent(incoming("burst-" + i, "x"))
+    state.handleEvent({event: "incoming_expired", requestId: "burst-" + i})
+    clock.now += 10
+  }
+  assert.equal(state.notified.length, 1)
+  clock.now += 5000
+  state.handleEvent(incoming("later", "x"))
+  assert.equal(state.notified.length, 2)
+  assert.equal(state.incoming.requestId, "later")
+}
+
+// The result of a receive points at what it saved: one file, the single
+// top-level folder the sender chose, or else the save folder itself. Only a
+// result on screen is offered, and the row disappears with it.
+{
+  const save = "/home/someone/Downloads"
+  const run = (files, initial = {}) => {
+    const state = engine({viewState: "receiving", saveDirectory: save, ...initial})
+    for (const file of files) state.handleEvent(received("a", file))
+    state.handleEvent({event: "incoming_done", sessionId: "a"})
+    return state
+  }
+  const folder = run([`${save}/Trip/a.jpg`, `${save}/Trip/sub/b.jpg`])
+  assert.deepEqual([folder.receivedShowMode, folder.receivedShowPath], ["item", `${save}/Trip`],
+    "a received folder is selected, not the folder it landed in")
+  assert.equal(folder.receivedFile, "", "several files still keep the plain result")
+  assert.equal(folder.cursors.at(-1), 1, "Done, under the folder row, is the default action")
+
+  const loose = run([`${save}/a.jpg`, `${save}/b.jpg`])
+  assert.deepEqual([loose.receivedShowMode, loose.receivedShowPath], ["folder", save],
+    "several loose files open the save folder")
+  const mixed = run([`${save}/Trip/a.jpg`, `${save}/b.jpg`])
+  assert.deepEqual([mixed.receivedShowMode, mixed.receivedShowPath], ["folder", save])
+  const outside = run(["/elsewhere/a.jpg", "/elsewhere/b.jpg"])
+  assert.deepEqual([outside.receivedShowMode, outside.receivedShowPath], ["folder", save],
+    "a path outside the save folder is never offered")
+
+  const nested = run([`${save}/Trip/only.jpg`])
+  assert.deepEqual([nested.receivedShowMode, nested.receivedShowPath], ["item", `${save}/Trip/only.jpg`],
+    "a single file is selected even inside a received folder")
+
+  // The count belongs to the session: the next receive starts its own target.
+  const next = run([`${save}/Trip/a.jpg`, `${save}/Trip/b.jpg`])
+  next.viewState = "receiving"
+  next.handleEvent(received("b", `${save}/c.jpg`))
+  next.handleEvent(received("b", `${save}/d.jpg`))
+  next.handleEvent({event: "incoming_done", sessionId: "b"})
+  assert.deepEqual([next.receivedShowMode, next.receivedShowPath], ["folder", save])
+
+  const held = run([`${save}/a.jpg`], {pendingOutgoing: {kind: "text"}})
+  assert.equal(held.receivedShowPath, "", "a result held behind a send never reached the screen")
+
+  const shown = run([`${save}/a.jpg`])
+  shown.showReceivedInFolder()
+  assert.deepEqual(Array.from(shown.notified.at(-1)), ["/plugin/bin/nearby-show-file", "item", `${save}/a.jpg`],
+    "the path reaches the script as one argument, never through a shell")
+}
+
+// A finished transfer is announced when the panel is not showing its result,
+// and only a finished receive can reopen it.
+{
+  const save = "/home/someone/Downloads"
+  const closed = {anyViewOpen: false, openViewCount: 0, saveDirectory: save}
+  const accepted = initial => {
+    const state = engine({viewState: "nearby", ...initial})
+    state.handleEvent(incoming("req"))
+    state.acceptIncoming()
+    state.handleEvent({event: "incoming_accepted", requestId: "req"})
+    state.notified.length = 0
+    return state
+  }
+
+  const done = accepted(closed)
+  done.handleEvent(received("s1", `${save}/photo.jpg`))
+  done.handleEvent({event: "incoming_done", sessionId: "s1"})
+  const doneNotices = done.notified.filter(command => command[0] !== "/plugin/bin/nearby-show-file")
+  assert.equal(doneNotices.length, 1)
+  assert.deepEqual(Array.from(doneNotices[0]), Model.panelNotificationCommand("showResult", "s1", [
+    "--app-name", "Nearby", "--urgency", "normal", "Received", "From Phone: req.txt",
+  ]), "a finished receive names what arrived and from whom, and its click reopens the result")
+
+  const summoned = []
+  done.shell = {summon: (id, args) => { summoned.push([id, args]); return true }}
+  assert.equal(done.showReceivedResult("s1"), "ok")
+  assert.equal(done.showReceivedResult("other"), "expired")
+  assert.equal(done.showReceivedResult(""), "expired")
+  done.finishTerminal()
+  assert.equal(done.showReceivedResult("s1"), "expired", "a dismissed result opens nothing")
+  assert.equal(summoned.length, 1)
+
+  const watched = accepted({saveDirectory: save})
+  watched.handleEvent(received("s2", `${save}/photo.jpg`))
+  watched.handleEvent({event: "incoming_done", sessionId: "s2"})
+  assert.deepEqual(notificationTitles(watched), [], "a result the open panel shows needs no notification")
+
+  // Open is not enough: a result held behind a newer request never showed.
+  const behind = accepted({saveDirectory: save})
+  behind.handleEvent(received("s5", `${save}/photo.jpg`))
+  behind.handleEvent(incoming("later"))
+  behind.notified.length = 0
+  behind.handleEvent({event: "incoming_done", sessionId: "s5"})
+  assert.equal(behind.viewState, "incoming")
+  assert.deepEqual(notificationTitles(behind), ["Received"], "a result the panel did not show is still announced")
+  assert.equal(behind.showReceivedResult("s5"), "expired", "and its click has no result to reopen")
+
+  const failed = accepted(closed)
+  failed.handleEvent({event: "incoming_progress", sessionId: "s3", name: "a.txt", sender: "Phone", bytes: 1, total: 2})
+  failed.handleEvent({event: "incoming_failed", sessionId: "s3", code: "disk_full", message: "No space left"})
+  assert.deepEqual(notificationCommands(failed).map(command => command.slice(5)), [[
+    "Transfer failed", Model.failureText("disk_full", "", strings),
+  ]], "a failed receive says why, with no click action")
+
+  const cancelled = accepted(closed)
+  cancelled.handleEvent({event: "incoming_progress", sessionId: "s4", name: "a.txt", sender: "Phone <b>", bytes: 1, total: 2})
+  cancelled.handleEvent({event: "incoming_cancelled", sessionId: "s4"})
+  assert.deepEqual(notificationCommands(cancelled).map(command => command.slice(5)), [[
+    "Transfer cancelled", "from Phone &lt;b&gt;",
+  ]], "peer text in a notification stays escaped")
+
+  const sending = engine(closed)
+  sending.beginOutgoing({kind: "text", device: sending.selectedDevice, text: "hi"})
+  const id = sending.outgoingTransferId
+  sending.handleEvent({event: "outgoing_preparing", transferId: id, name: "Trip", count: 2, total: 10, target: "Phone"})
+  sending.handleEvent({event: "outgoing_progress", transferId: id, name: "Trip/b.jpg", bytes: 5, total: 10, target: "Phone"})
+  sending.handleEvent({event: "outgoing_done", transferId: id, target: "Phone"})
+  assert.deepEqual(notificationCommands(sending), [[
+    "omarchy-notification-send", "--app-name", "Nearby", "--urgency", "normal", "Sent", "To Phone: Trip",
+  ]], "a finished send names the selection, not the last file, and has nothing to reopen")
+
+  const declined = engine(closed)
+  declined.beginOutgoing({kind: "text", device: declined.selectedDevice, text: "hi"})
+  declined.handleEvent({event: "outgoing_failed", transferId: declined.outgoingTransferId, code: "declined", message: "Declined"})
+  assert.deepEqual(notificationCommands(declined).map(command => command.slice(5)), [[
+    "Transfer failed", Model.failureText("declined", "", strings),
+  ]])
+
+  const cancelledHere = engine({saveDirectory: save})
+  cancelledHere.beginOutgoing({kind: "text", device: cancelledHere.selectedDevice, text: "hi"})
+  cancelledHere.handleEvent({event: "outgoing_cancelled", transferId: cancelledHere.outgoingTransferId})
+  assert.deepEqual(notificationTitles(cancelledHere), [], "a cancel the open panel shows needs no notification")
+}
+assert.match(source, /IpcHandler\s*\{[\s\S]*?function showResult\(sessionId: string\): string \{ return root\.showReceivedResult\(sessionId\) \}/,
+  "the click action of a finished receive must reach the service")
+
+// Discovery reports whether anything was found, which only the device list
+// shows. A phone announcing itself while a result, a request or a transfer is
+// on screen must not retitle it "Ready".
+{
+  const phone = {alias: "Phone", fingerprint: "phone-fp", deviceType: "mobile", ip: "192.0.2.2", port: 53317, protocol: "https"}
+  const save = "/home/someone/Downloads"
+  const result = engine({viewState: "receiving", saveDirectory: save})
+  result.handleEvent(received("a", `${save}/photo.jpg`))
+  result.handleEvent({event: "incoming_done", sessionId: "a"})
+  assert.equal(result.statusText, "Received")
+  result.handleEvent({event: "device", device: phone})
+  result.handleEvent({event: "peer_snapshot", devices: [phone]})
+  assert.equal(result.statusText, "Received", "a device announcing itself must not retitle the result")
+  assert.equal(result.devices.length, 1, "the device list still follows discovery")
+
+  const request = engine({viewState: "nearby"})
+  request.handleEvent(incoming("req"))
+  const header = request.statusText
+  request.handleEvent({event: "device", device: phone})
+  assert.equal(request.statusText, header, "a pending request keeps its header")
+
+  const list = engine({viewState: "nearby"})
+  list.handleEvent({event: "device", device: phone})
+  assert.equal(list.statusText, "Ready", "the device list still reports what was found")
+  list.handleEvent({event: "peer_snapshot", devices: []})
+  assert.equal(list.statusText, "Looking nearby…")
+}
+
+// A received link opens only when chosen, only while its text is on screen,
+// and through Omarchy's browser launcher as one argument.
+{
+  const state = engine({viewState: "nearby"})
+  state.handleEvent({event: "incoming_text", sessionId: "t1", sender: "Phone", text: "https://omarchy.org/manual"})
+  assert.equal(state.viewState, "text")
+  state.notified.length = 0
+  state.openReceivedLink()
+  assert.deepEqual(state.notified.map(command => Array.from(command)), [["omarchy-launch-browser", "https://omarchy.org/manual"]])
+
+  state.notified.length = 0
+  state.viewState = "success"
+  state.openReceivedLink()
+  assert.deepEqual(state.notified, [], "a link that is no longer on screen does not open")
+
+  const plain = engine({viewState: "nearby"})
+  plain.handleEvent({event: "incoming_text", sessionId: "t2", sender: "Phone", text: "Dinner at 8? https://example.com"})
+  plain.notified.length = 0
+  plain.openReceivedLink()
+  assert.deepEqual(plain.notified, [], "text that is not exactly one link opens nothing")
+}
+
+// Helper stderr is logged by severity, never as a blanket warning: routine
+// discovery traces (peer aliases and addresses among them) go to debug.
+{
+  for (const label of ["nearby backend", "nearby helper repair"]) {
+    assert.ok(source.includes(`owner.logHelperLine("${label}", line)`),
+      `${label} stderr must go through logHelperLine`)
+  }
+  assert.doesNotMatch(source, /stderr:[^\n]*console\.warn/, "no stderr reader may warn about every line")
+
+  const logged = []
+  const logHelperLine = new Function("Model", "console", `return ${extractFunction("logHelperLine")}`)(Model, {
+    debug: (...args) => logged.push(["debug", ...args]),
+    warn: (...args) => logged.push(["warn", ...args]),
+  })
+  logHelperLine("nearby backend", "peer registered: Phone")
+  logHelperLine("nearby backend", "HTTP fallback failed: scan aborted")
+  assert.deepEqual(logged, [
+    ["debug", "nearby backend", "peer registered: Phone"],
+    ["warn", "nearby backend", "HTTP fallback failed: scan aborted"],
+  ])
 }
 
 console.log("service state tests passed")

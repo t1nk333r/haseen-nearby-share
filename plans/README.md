@@ -19,7 +19,7 @@ its STOP conditions, and update your row when done.
    Omarchy shell, not this repository, and changes there are overwritten on the
    next system update.
 3. **Never modify `backend/`.** It is byte-identical to upstream
-   (`git log 3f54d18..HEAD -- backend/` is empty), which is what keeps rebases
+   (`git diff <last-synced commit in UPSTREAM.md> -- backend/` is empty), which is what keeps rebases
    cheap and what plan 015's release model depends on. Backend bugs go upstream
    via plan 018.
 
