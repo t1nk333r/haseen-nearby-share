@@ -807,7 +807,7 @@ complete until those versions and results are written down.
     onto a nearly full disk: each error must appear in Spanish. Restore the
     original language.
 
-32. Open the popup with `omarchy-shell oma.nearby open` and press Enter, then
+32. Open the popup with `omarchy-shell haseen.nearby-share open` and press Enter, then
     Space, without touching the arrow keys: Nearby must stay on. Send a file
     from a peer, open the popup on the request and press Enter: nothing must
     happen. Press an arrow key, then Enter on Accept: the transfer must start.

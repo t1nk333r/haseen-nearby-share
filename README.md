@@ -173,22 +173,11 @@ The published installation does not require Rust, compile code, install packages
 or request administrator privileges. For a local build, see
 [Contributing](CONTRIBUTING.md).
 
-## Install
+## Helper download
 
-Install and enable through Omarchy's plugin manager:
-
-```sh
-omarchy plugin add https://github.com/jfg96/omarchy-nearby --enable
-```
-
-To uninstall Nearby:
-
-```sh
-omarchy plugin remove oma.nearby
-```
-
-Add `--yes` for unattended installation. The widget appears in the right section
-of the bar by default.
+Install this fork as described in [Install](#install) above; upstream's
+`omarchy plugin add` command installs upstream's `oma.nearby`, not this fork.
+The widget appears in the right section of the bar by default.
 
 When the receiver starts, the launcher downloads the exact helper selected by
 the checkout, verifies its size and SHA256, and caches it in the user's XDG data
@@ -220,14 +209,12 @@ commands, or [troubleshooting](docs/TROUBLESHOOTING.md) if a device does not app
 ## Update
 
 ```sh
-omarchy plugin update oma.nearby
+git -C ~/.config/omarchy/plugins/haseen.nearby-share pull --ff-only
 ```
 
-Installs and updates follow the `stable` branch, which only moves when a
-release is published, so an update always brings a released version.
-
-Add `--yes` for unattended updates. The next receiver start resolves the helper
-selected by the updated checkout. Deliberate local builds take priority until
+This fork has only `main`; upstream's `stable` branch, which Omarchy's plugin
+manager follows, does not exist here. The next receiver start resolves the
+helper selected by the updated checkout. Deliberate local builds take priority until
 their [developer override is disabled](CONTRIBUTING.md#return-to-the-published-helper).
 
 ## Documentation

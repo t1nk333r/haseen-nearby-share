@@ -67,6 +67,15 @@ assert.match(source, /Component\.onDestruction:\s*if \(engine && viewRegistered\
   "a view torn down while open must release its claim on discovery")
 assert.match(source, /viewState === "incoming_pin_settings"\) return incomingPinEnabled \? strings\.t\("hero.protectionEnabled"\) : strings\.t\("hero.protectionDisabled"\)/,
   "PIN settings must expose their state in the hero instead of repeating it in the body")
+// Upstream 1.2.16 rules the hero off from the body in every view, as
+// Omarchy's own panels do; the Quick Share removal had dropped that rule.
+{
+  const heroEnd = source.indexOf("id: heroControls")
+  const listStart = source.indexOf('visible: root.viewState === "nearby"; width: parent.width', heroEnd)
+  assert.ok(heroEnd > 0 && listStart > heroEnd, "the hero controls precede the device list")
+  assert.match(source.slice(heroEnd, listStart), /\n\s*PanelSeparator \{ width: parent\.width \}\n/,
+    "an unconditional separator sits between the hero controls and the device list")
+}
 assert.match(source, /PanelSectionHeader \{ visible:root\.receiverSettingsShown; text:strings\.t\("section\.receiveSettings"\)/,
   "the receiver settings sit under a section of their own")
 // Rescan is a hero action beside the switch, reachable by pointer and keyboard.

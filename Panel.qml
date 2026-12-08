@@ -548,6 +548,8 @@ Panel {
             }
           }
         }
+        PanelSeparator { width: parent.width }
+
         Column {
           visible: root.viewState === "nearby"; width: parent.width; spacing: Style.space(6)
           PanelSectionHeader { text: root.helperBlocksNearby ? strings.t("section.helper") : strings.t("section.devices"); foreground:root.foreground; fontFamily:root.fontFamily }

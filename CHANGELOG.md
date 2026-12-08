@@ -17,8 +17,10 @@
   - The header holds Rescan, the device-name cog and the receiver switch, left
     to right. The cog keeps cursor index `-2` and stays shown while the receiver
     is off; Rescan, upstream's `-2`, is `-3` here and, as upstream, is drawn
-    only while the receiver is ready. The settings rows (Save to, PIN) follow
-    the devices as upstream lays them out.
+    only while the receiver is ready. The cog is now the same full-foreground
+    `PanelActionButton` as Rescan; it was a dimmed borderless button. Upstream's
+    separator under the header is back, and the settings rows (Save to, PIN)
+    follow the devices as upstream lays them out.
   - The bar mark and the header icon stay the glyph the owner chose
     (`md-google_nearby`) instead of upstream's Nearby logo. A glyph is tinted by
     the bar button's `active` state itself, so it gets upstream's active tint.
@@ -35,6 +37,10 @@
     destruction-safe `owner` reference.
   - The fork's own strings (device name, "Applying new name…", the settings
     write failure) stay English; upstream's text comes from its catalogues.
+  - `patches/nearby-helper-version-and-safe-diagnostics.patch` is removed: it
+    no longer applies, and upstream now has `--version` and debug-level helper
+    diagnostics (`patches/BUILD-AND-LAND.md` records why). The README's upstream
+    half no longer tells readers to install, remove or update `oma.nearby`.
 
 - **Renamed to `haseen.nearby-share`, a haseen plugin that also runs on
   Omarchy.** The plugin id, the IPC target (`omarchy-shell haseen.nearby-share
