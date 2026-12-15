@@ -270,6 +270,7 @@ function engine(initial = {}) {
     outgoingTransferId: "",
     pendingOutgoing: null,
     stagedPaths: [],
+    unseenReceived: false,
     pinError: "",
     incomingPinEnabled: false,
     incomingPinUpdating: false,
@@ -2616,3 +2617,25 @@ assert.match(source, /IpcHandler\s*\{[\s\S]*?function showResult\(sessionId: str
 }
 
 console.log("service state tests passed")
+
+// A receive that finishes while every panel is closed keeps the bar icon in its
+// active colour until a panel opens, so it is not missed once the transfer ends.
+{
+  const state = engine({viewState: "receiving", saveDirectory: "/home/someone/Downloads", openViewCount: 0, anyViewOpen: false})
+  state.handleEvent(received("a", "/home/someone/Downloads/photo.jpg"))
+  state.handleEvent({event: "incoming_done", sessionId: "a"})
+  assert.equal(state.unseenReceived, true, "a receive finished behind a closed panel is unseen")
+  state.viewOpened()
+  assert.equal(state.unseenReceived, false, "opening a panel marks it seen")
+}
+{
+  const state = engine({viewState: "receiving", saveDirectory: "/home/someone/Downloads"})
+  state.handleEvent(received("a", "/home/someone/Downloads/photo.jpg"))
+  state.handleEvent({event: "incoming_done", sessionId: "a"})
+  assert.equal(state.unseenReceived, false, "a receive shown in an open panel is already seen")
+}
+{
+  const state = engine({viewState: "nearby", openViewCount: 0, anyViewOpen: false})
+  state.handleEvent({event: "incoming_text", sessionId: "text", sender: "Alice", text: "hello"})
+  assert.equal(state.unseenReceived, true, "a text that arrives behind a closed panel is unseen")
+}

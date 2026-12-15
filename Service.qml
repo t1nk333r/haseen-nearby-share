@@ -218,6 +218,9 @@ Item {
   // openness is a count rather than a flag: discovery runs while any view is
   // open and stops when the last one closes.
   property int openViewCount: 0
+  // Something arrived while no panel was open: the bar icon keeps its active
+  // colour until a panel opens, so a finished receive is not missed.
+  property bool unseenReceived: false
   readonly property bool anyViewOpen: openViewCount > 0
   readonly property bool backendRunning: backend.running
 
@@ -447,6 +450,7 @@ Item {
 
   function viewOpened() {
     openViewCount++
+    unseenReceived = false
     if (openViewCount !== 1) return
     if (viewState === "nearby" && receiverEnabled && backendReady) startDiscovery()
   }
@@ -1061,6 +1065,7 @@ Item {
       if (pendingOutgoing!==null||activeIncomingSession!=="") incomingTextPending=true
       else if (incoming!==null) { incomingTextPending=true; if(viewState==="receiving"){viewState="incoming";statusText=strings.t("status.incomingTransfer");cursorRequested(1)} }
       else { incomingTextPending=false; transferPeer=incomingTextSender; viewState="text"; stopDiscovery() }
+      if (openViewCount === 0) unseenReceived = true
       if (notificationNeeded(!incomingTextPending))
         Quickshell.execDetached(["omarchy-notification-send","--app-name","Nearby","--urgency","normal",strings.t("status.textReceived"),strings.t("notify.textBody", [Model.notificationText(event.sender)])])
     }
@@ -1076,7 +1081,7 @@ Item {
     }
     else if (event.event === "incoming_progress") { if(String(event.sessionId)===lastEndedIncomingSession)return; if(activeIncomingSession===""){if(viewState!=="receiving")return;activeIncomingSession=String(event.sessionId)} if(activeIncomingSession!==String(event.sessionId))return; if(pendingOutgoing)return; viewState="receiving"; transferName=String(event.name); transferPeer=String(event.sender); progress=event.total>0 ? event.bytes/event.total : 0; noteProgress(event.bytes, event.total) }
     else if (event.event === "file_received") { if(activeIncomingSession===""){if(viewState!=="receiving")return;activeIncomingSession=String(event.sessionId)} if(activeIncomingSession!==String(event.sessionId))return; if(receivedSession!==activeIncomingSession){receivedSession=activeIncomingSession;receivedFileCount=0} var top=Model.receivedTopEntry(saveDirectory, event.path); if(receivedFileCount===0){receivedTop=top;receivedTopMixed=top===""}else if(top!==receivedTop)receivedTopMixed=true; receivedFileCount++; lastReceivedPath=String(event.path); if(pendingOutgoing)return; transferName=String(event.name); transferPeer=String(event.sender) }
-    else if (event.event === "incoming_done") { if(activeIncomingSession!==String(event.sessionId))return; var doneSession=String(event.sessionId); finishIncoming("success",strings.t("status.received"),true); offerReceivedFile(doneSession); notifyFinished(viewState==="success"&&!transferWasOutgoing, strings.t("status.received"), strings.t("notify.incomingBody", [Model.notificationText(transferPeer), Model.notificationText(receivedSummary)]), doneSession) }
+    else if (event.event === "incoming_done") { if(activeIncomingSession!==String(event.sessionId))return; var doneSession=String(event.sessionId); finishIncoming("success",strings.t("status.received"),true); if(openViewCount===0)unseenReceived=true; offerReceivedFile(doneSession); notifyFinished(viewState==="success"&&!transferWasOutgoing, strings.t("status.received"), strings.t("notify.incomingBody", [Model.notificationText(transferPeer), Model.notificationText(receivedSummary)]), doneSession) }
     else if (event.event === "incoming_cancelled") { if(activeIncomingSession===""){if(viewState!=="receiving")return;activeIncomingSession=String(event.sessionId)} if(activeIncomingSession!==String(event.sessionId))return; finishIncoming("error",strings.t("status.transferCancelled"),false); notifyFinished(viewState==="error", strings.t("status.transferCancelled"), strings.t("transfer.from", [Model.notificationText(transferPeer)]), "") }
     else if (event.event === "incoming_failed") { if(activeIncomingSession===""){if(viewState!=="receiving")return;activeIncomingSession=String(event.sessionId)} if(activeIncomingSession!==String(event.sessionId))return; var receiveFailure=Model.failureText(event.code, event.message, strings); finishIncoming("error",receiveFailure,false); notifyFinished(viewState==="error", strings.t("status.transferFailed"), Model.notificationText(receiveFailure), "") }
     else if (event.event === "incoming_declined") { incomingQueue=Model.removeIncoming(incomingQueue,event.requestId) }

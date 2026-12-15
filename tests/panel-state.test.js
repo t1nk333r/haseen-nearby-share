@@ -23,8 +23,8 @@ assert.match(source, /barIconColor:\s*root\.receiverEnabled\s*\?\s*barForeground
   "the bar icon must dim when receiver is disabled")
 assert.match(source, /BarIconButton[\s\S]*?foreground:\s*root\.barIconColor/,
   "the bar icon button must use barIconColor")
-assert.match(source, /readonly property bool barIconActive:\s*root\.incoming !== null \|\| root\.viewState === "receiving" \|\| root\.viewState === "sending" \|\| root\.viewState === "pin"/,
-  "bar active state must cover incoming requests and transfers")
+assert.match(source, /readonly property bool barIconActive:\s*root\.incoming !== null \|\| root\.viewState === "receiving" \|\| root\.viewState === "sending" \|\| root\.viewState === "pin" \|\| root\.viewState === "text" \|\| root\.unseenReceived/,
+  "bar active state must cover incoming requests, transfers, a waiting text and an unseen receive")
 assert.match(source, /active:\s*root\.barIconActive/,
   "the bar button must use the shared active state")
 // The owner's bar mark is a font glyph (md-google_nearby), not upstream's
