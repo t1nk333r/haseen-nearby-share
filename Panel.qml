@@ -43,7 +43,7 @@ Panel {
   readonly property color dim: Qt.darker(foreground, 1.4)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property color barIconColor: root.receiverEnabled ? barForeground : Qt.darker(barForeground, 1.55)
-  readonly property bool barIconActive: root.incoming !== null || root.viewState === "receiving" || root.viewState === "sending" || root.viewState === "pin"
+  readonly property bool barIconActive: root.incoming !== null || root.viewState === "receiving" || root.viewState === "sending" || root.viewState === "pin" || root.viewState === "text" || root.unseenReceived
 
   readonly property string deviceNameMode: engine ? engine.deviceNameMode : "hostname"
   readonly property string customDeviceName: engine ? engine.customDeviceName : ""
@@ -58,6 +58,7 @@ Panel {
   readonly property var selectedDevice: engine ? engine.selectedDevice : null
   readonly property var stagedPaths: engine && engine.stagedPaths ? engine.stagedPaths : []
   readonly property string viewState: engine ? engine.viewState : "nearby"
+  readonly property bool unseenReceived: engine ? engine.unseenReceived === true : false
   readonly property string statusText: engine ? engine.statusText : strings.t("engine.notLoaded")
   readonly property string errorText: engine ? engine.errorText : strings.t("engine.notLoaded")
   readonly property var incomingQueue: engine ? engine.incomingQueue : []
