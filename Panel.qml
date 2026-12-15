@@ -56,6 +56,7 @@ Panel {
   readonly property bool discoveryActive: engine ? engine.discoveryActive : false
   readonly property var devices: engine ? engine.devices : []
   readonly property var selectedDevice: engine ? engine.selectedDevice : null
+  readonly property var stagedPaths: engine && engine.stagedPaths ? engine.stagedPaths : []
   readonly property string viewState: engine ? engine.viewState : "nearby"
   readonly property string statusText: engine ? engine.statusText : strings.t("engine.notLoaded")
   readonly property string errorText: engine ? engine.errorText : strings.t("engine.notLoaded")
@@ -552,6 +553,9 @@ Panel {
 
         Column {
           visible: root.viewState === "nearby"; width: parent.width; spacing: Style.space(6)
+          // Files handed in from a file manager: the next device chosen gets them.
+          PanelSectionHeader { visible: root.stagedPaths.length > 0; text: strings.t("section.send"); foreground:root.foreground; fontFamily:root.fontFamily }
+          Text { visible: root.stagedPaths.length > 0; width:parent.width; textFormat:Text.PlainText; text: Model.incomingSummary(root.stagedPaths.map(function(path) { return {name: String(path).split("/").pop()} }), strings); elide:Text.ElideMiddle; color:root.foreground; font.family:root.fontFamily; font.pixelSize:Style.font.body; font.bold:true; bottomPadding:Style.space(6) }
           PanelSectionHeader { text: root.helperBlocksNearby ? strings.t("section.helper") : strings.t("section.devices"); foreground:root.foreground; fontFamily:root.fontFamily }
           // Silent while the helper row owns the view: its text there was
           // errorText, which the row states once already.

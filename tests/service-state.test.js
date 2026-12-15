@@ -158,7 +158,7 @@ const functionNames = [
   "downloadDirChangeBusy", "setDownloadDir", "useDownloads", "restartBackend", "toggleReceiver", "finishReceiverShutdown",
   "persistDeviceName", "chooseNameMode", "submitCustomName", "restartForName",
   "closeDeviceName", "requestCustomNameFocus", "finishNameShutdown",
-  "startDiscovery", "forceFullDiscovery", "stopDiscovery", "chooseDevice", "clearTarget",
+  "startDiscovery", "forceFullDiscovery", "stopDiscovery", "chooseDevice", "clearTarget", "stageFiles",
   "openIncomingPinSettings", "beginIncomingPinEdit", "requestDisableIncomingPin",
   "cancelIncomingPinSettings", "submitIncomingPin", "confirmDisableIncomingPin",
   "failWith", "cancelOutgoing", "failTextCopy", "noteTextCopied",
@@ -269,6 +269,7 @@ function engine(initial = {}) {
     activeIncomingSession: "",
     outgoingTransferId: "",
     pendingOutgoing: null,
+    stagedPaths: [],
     pinError: "",
     incomingPinEnabled: false,
     incomingPinUpdating: false,
@@ -2572,6 +2573,46 @@ assert.match(source, /IpcHandler\s*\{[\s\S]*?function showResult\(sessionId: str
     ["debug", "nearby backend", "peer registered: Phone"],
     ["warn", "nearby backend", "HTTP fallback failed: scan aborted"],
   ])
+}
+
+{
+  // Files handed in over IPC wait for a device, then go to it as one send.
+  const summoned = []
+  const state = engine({viewState: "nearby", selectedDevice: null,
+    devices: [{fingerprint: "phone", alias: "Phone"}]})
+  state.shell = {summon: (id, args) => { summoned.push(id); return true }}
+  assert.equal(state.stageFiles("not json"), "invalid")
+  assert.equal(state.stageFiles(JSON.stringify({paths: ["relative.txt"]})), "invalid")
+  assert.equal(state.stageFiles(JSON.stringify(["/bare/array"])), "invalid")
+  assert.equal(state.stageFiles(JSON.stringify({paths: ["/home/u/a.txt", "/home/u/b c.pdf"]})), "ok")
+  assert.deepEqual(Array.from(summoned), ["haseen.nearby-share"])
+  assert.equal(state.viewState, "nearby")
+  state.chooseDevice(0)
+  assert.equal(state.stagedPaths.length, 0)
+  const command = state.sent.find(c => c.command === "send_files")
+  assert.ok(command, "choosing a device with staged files must send them")
+  assert.deepEqual(Array.from(command.paths), ["/home/u/a.txt", "/home/u/b c.pdf"])
+}
+
+{
+  // A transfer in progress is not swapped for the device list.
+  const state = engine({viewState: "sending"})
+  state.shell = {summon: () => true}
+  assert.equal(state.stageFiles(JSON.stringify({paths: ["/a"]})), "busy")
+  assert.equal(state.stagedPaths.length, 0)
+}
+
+{
+  // Closing the last view drops staged files, so a later device click opens
+  // the target menu instead of sending something chosen earlier.
+  const state = engine({viewState: "nearby", selectedDevice: null,
+    devices: [{fingerprint: "phone", alias: "Phone"}]})
+  state.shell = {summon: () => true}
+  state.stageFiles(JSON.stringify({paths: ["/a"]}))
+  state.viewClosed()
+  assert.equal(state.stagedPaths.length, 0)
+  state.chooseDevice(0)
+  assert.equal(state.viewState, "target")
 }
 
 console.log("service state tests passed")

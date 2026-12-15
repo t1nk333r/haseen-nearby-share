@@ -173,6 +173,10 @@ Item {
   property var lastIncomingNotification: null
   property string outgoingTransferId: ""
   property var pendingOutgoing: null
+  // Files handed in over IPC (a file manager's "Send with Nearby"). They wait
+  // for a device to be chosen in the panel; the last view closing drops them so
+  // a later click on a device never sends something picked minutes ago.
+  property var stagedPaths: []
   property string pinError: ""
   property bool incomingPinEnabled: false
   property bool incomingPinUpdating: false
@@ -369,6 +373,10 @@ Item {
     function receiverOff(): string { if (root.receiverEnabled) root.toggleReceiver(); return "ok" }
     function receiverToggle(): string { root.toggleReceiver(); return "ok" }
     function name(): string { return root.advertisedName }
+    // {"paths": [absolute paths]}. An object, not a bare array: qs ipc reads a
+    // top-level [...] argument as a list of arguments. Opens the panel on the
+    // device list and sends the files to whichever device is chosen next.
+    function sendFiles(paths: string): string { return root.stageFiles(paths) }
     // The same repair the panel button runs, for a shell whose bar is not
     // where the user is looking when the helper stops matching.
     function retryHelper(): string { if (root.helperUpdating) return "busy"; root.startHelperUpdate(); return "ok" }
@@ -444,7 +452,27 @@ Item {
   }
   function viewClosed() {
     if (openViewCount > 0) openViewCount--
-    if (openViewCount === 0) stopDiscovery()
+    if (openViewCount === 0) { stagedPaths = []; stopDiscovery() }
+  }
+
+  // Busy states are refused rather than queued: a transfer or a prompt the
+  // user is answering must not be swapped for the device list under them.
+  function stageFiles(raw) {
+    var list
+    try { list = JSON.parse(String(raw || "")) } catch (e) { return "invalid" }
+    list = list && typeof list === "object" ? list.paths : null
+    if (!Array.isArray(list)) return "invalid"
+    list = list.filter(function(v) { return typeof v === "string" && v.charAt(0) === "/" })
+    if (!list.length) return "invalid"
+    if (pendingOutgoing || ["sending", "receiving", "pin", "incoming", "text"].indexOf(viewState) !== -1) return "busy"
+    stagedPaths = list
+    selectedDevice = null
+    viewState = "nearby"
+    var result = summonView("summon")
+    if (result !== "ok") { stagedPaths = []; return result }
+    if (openViewCount > 0 && receiverEnabled && backendReady) startDiscovery()
+    cursorRequested(0)
+    return "ok"
   }
 
   // A desktop notification exists to reach a user who is not looking at the
@@ -704,7 +732,18 @@ Item {
   // "Ready".
   function noteDiscoveryStatus() { if (viewState === "nearby") statusText=devices.length ? strings.t("status.ready") : strings.t("status.lookingNearby") }
   function stopDiscovery() { discoveryActive = false; send({command:"discovery_stop"}) }
-  function chooseDevice(index) { if (index >= 0 && index < devices.length) { selectedDevice = devices[index]; viewState = "target"; cursorRequested(0) } }
+  function chooseDevice(index) {
+    if (index < 0 || index >= devices.length) return
+    selectedDevice = devices[index]
+    if (stagedPaths.length) {
+      var paths = stagedPaths
+      stagedPaths = []
+      if (!backend.running) { failWith(strings.t("engine.notLoaded")); return }
+      beginOutgoing({kind:"files", device:selectedDevice, paths:paths})
+      return
+    }
+    viewState = "target"; cursorRequested(0)
+  }
   function clearTarget() { viewState = "nearby"; selectedDevice = null; cursorRequested(0) }
   function openIncomingPinSettings() { if(!backendReady)return; incomingPinError=""; viewState="incoming_pin_settings"; cursorRequested(0) }
   function beginIncomingPinEdit() { if(incomingPinUpdating||!backendReady)return; incomingPinError=""; viewState="incoming_pin_edit"; incomingPinCleared(); incomingPinFocusRequested() }
