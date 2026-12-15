@@ -86,11 +86,20 @@ installs it.
 ## IPC
 
 ```sh
-omarchy-shell haseen.nearby-share receiverOn    # also receiverOff, receiverToggle
-omarchy-shell haseen.nearby-share name          # the name this machine advertises
-omarchy-shell haseen.nearby-share status        # LocalSend engine
-omarchy-shell haseen.nearby-share configProbe   # where the settings came from
+haseen shell ipc haseen.nearby-share receiverOn    # also receiverOff, receiverToggle
+haseen shell ipc haseen.nearby-share name          # the name this machine advertises
+haseen shell ipc haseen.nearby-share status        # LocalSend engine
+haseen shell ipc haseen.nearby-share configProbe   # where the settings came from
+haseen shell ipc haseen.nearby-share sendFiles '{"paths":["/abs/a.pdf","/abs/b.png"]}'
 ```
+
+`sendFiles` takes a JSON object whose `paths` is an array of absolute file
+paths (an object because `qs ipc` reads a bare `[...]` as several arguments),
+opens the panel on the device list and sends them to the next device chosen
+there. It answers `ok`, `invalid` (no absolute paths in it) or `busy` (a
+transfer or prompt is in progress). Closing the panel drops the files. This is
+what a file manager's "Send with Nearby" entry calls; see
+`integrations/strata/` for Strata.
 
 `status` reports `configured` beside `enabled`: a receiver that is off because
 it was turned off and one that is off because its settings never resolved are

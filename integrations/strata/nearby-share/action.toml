@@ -1,0 +1,16 @@
+schema_version = 1
+id = "nearby-share"
+name = "Send with Nearby"
+description = "Send the selected files to a nearby device over LocalSend"
+icon = "send"
+enabled = true
+menu = "top"
+
+[when]
+kinds = ["file"]
+min_items = 1
+
+[run]
+runtime = "python"
+entrypoint = "main.py"
+mode = "whole-selection"
