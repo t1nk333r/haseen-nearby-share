@@ -40,6 +40,10 @@ Panel {
 
   readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
   readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
+  // The bar icon's active tint. Themes often make urgent a muted tone close to
+  // the bar foreground, where a tinted icon is hard to tell apart; accent is the
+  // colour a theme makes stand out.
+  readonly property color barIconActiveColor: Commons.Color.accent
   readonly property color dim: Qt.darker(foreground, 1.4)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property color barIconColor: root.receiverEnabled ? barForeground : Qt.darker(barForeground, 1.55)
@@ -480,6 +484,7 @@ Panel {
     id: button; anchors.fill: parent; bar: root.bar; text: "\u{f02b9}"
     foreground: root.barIconColor
     active: root.barIconActive
+    activeColor: root.barIconActiveColor
     tooltipText: !root.receiverEnabled ? strings.t("bar.turnedOff") : (root.backendReady ? (root.viewState === "pin" ? strings.t("bar.pinRequired") : (root.incoming ? strings.t("status.incomingTransfer") : strings.t("bar.ready"))) : strings.t("bar.unavailable"))
     onPressed: function(code) { root.toggle() }
   }
